@@ -29,9 +29,10 @@ import ImportWizard from "./components/ImportWizard.jsx";
 import { TODAY } from "./lib/date.js";
 import { logActivity } from "./lib/activity.js";
 import { initSync, debouncedSync, syncKeyToFirestore, getSyncStatus, retryPendingSync } from "./lib/sync.js";
-import { getDeviceInvoicePrefix, buildSaleInvoiceId, buildDraftInvoiceId, buildZatcaInvoiceNumber } from "./lib/saleId.js";
+import { getDeviceInvoicePrefix, buildSaleInvoiceId, buildDraftInvoiceId, buildZatcaInvoiceNumber, DEVICE_INVOICE_PREFIX_KEY } from "./lib/saleId.js";
 import { nextCellId as _gridNextCellId } from "./lib/gridNav.js";
 import { resolveKeyOnRestore as _resolveKeyOnRestore } from "./lib/syncMerge.js";
+import { initDeviceRegistry, claimDevicePrefix, isDeviceRegistryReady, newOwnerNonce } from "./lib/deviceRegistry.js";
 import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, backfillCatalogue } from "./lib/catalogueCloud.js";
 import { catalogueSubEnabled, setCatalogueSubEnabled, CATALOGUE_FLAG_KEY } from "./lib/catalogueFlag.js";
 import { initPurchaseStore, setPurchaseInvoicesLocal, loadPurchaseInvoices, flushPurchaseSync, subscribePurchaseChanges, getPurchaseRevision } from "./lib/purchaseStore.js";
@@ -159,6 +160,10 @@ function catalogueSubOn(){ return catalogueSubEnabled(); }
 // Debounced per-key cloud backup engine (src/lib/sync.js). Inject the Firestore
 // handles the same way; must come after db exists, before any screen renders.
 initSync({ db, doc, setDoc, runTransaction });
+// Device-prefix lease — stops two cloned tills (second device set up by copying
+// the first's data) from sharing an invoice prefix and minting colliding sale
+// IDs, which the id-keyed merge would silently collapse into one (lost sale).
+initDeviceRegistry({ db, doc, runTransaction });
 // Purchase documents & orders persist to Firestore SUBCOLLECTIONS (one document
 // each), never the capped client_data document — the same shape as the sales
 // archive. The adapters plug into the local stores' cloud seam; the active
@@ -1234,8 +1239,28 @@ async function reclaimLegacySessionFields(licenseKey){
   }catch(e){console.warn("[Sessions] reclaim skipped:",e.message);}
 }
 
+// Runtime-only owner nonce — regenerated every app load and NEVER persisted, so
+// a byte-copied localStorage cannot carry it. This is what lets the cloud tell a
+// cloned till apart from the original (see deviceRegistry.js / deviceId.js).
+const DEVICE_OWNER_NONCE = newOwnerNonce();
+// Claim (or re-roll) this device's invoice prefix in the cloud registry and
+// persist a re-rolled prefix locally. Future invoices use the new prefix;
+// already-issued sales keep their stored IDs. Safe no-op offline / pre-auth.
+async function claimDevicePrefixAndPersist(licenseKey){
+  try{
+    if(!licenseKey || !isDeviceRegistryReady()) return;
+    const current = getDeviceInvoicePrefix();
+    const res = await claimDevicePrefix(licenseKey, current, DEVICE_OWNER_NONCE);
+    if(res && res.prefix && res.prefix !== current){
+      try{ localStorage.setItem(DEVICE_INVOICE_PREFIX_KEY, res.prefix); }catch(_){ }
+      console.warn(`[DeviceID] Invoice prefix re-rolled ${current} -> ${res.prefix}: another till holds ${current}. Future invoices use the new prefix; existing sales keep their IDs.`);
+    }
+  }catch(e){ console.warn("[DeviceID] prefix claim skipped:", e&&e.message); }
+}
+
 async function restoreFromFirestore(licenseKey){
   if(!licenseKey)return false;
+  await claimDevicePrefixAndPersist(licenseKey);
   try{
     const docRef=doc(db,"client_data",licenseKey);
     const snap=await getDoc(docRef);
@@ -17555,6 +17580,20 @@ export default function App(){
   
   // Offline sync state
   const {isOnline,syncQueue,justCameOnline}=useOfflineSync();
+  // Device-prefix lease heartbeat. Keeps this till's invoice-prefix claim fresh
+  // so a retired till frees its prefix after the lease, and re-rolls promptly if
+  // THIS device is a clone that booted with another till's prefix (the restore
+  // path also claims, but a resumed clone with local data may skip boot restore).
+  useEffect(()=>{
+    let stop=false;
+    const beat=async()=>{
+      if(stop||!navigator.onLine)return;
+      try{ const lk=LS.get("restopos_license_v2")?.licenseKey; if(lk)await claimDevicePrefixAndPersist(lk); }catch(_){ }
+    };
+    const t0=setTimeout(beat,8000);
+    const iv=setInterval(beat,5*60*1000);
+    return()=>{stop=true;clearTimeout(t0);clearInterval(iv);};
+  },[]);
   // ═══════════════════════════════════════════════════════════════════
   // ZATCA FIRESTORE RESTORE — runs once on load. Repopulates the local
   // invoice cache (and repairs the ICV counter / hash chain) from the
