@@ -7317,7 +7317,7 @@ function SalesProgressBar({sales}){
   const pbSettings=LS.get("restopos_progressbar_settings")||{};
   if(!pbSettings.enabled||!pbSettings.goal)return null;
   const goal=pbSettings.goal||1;
-  const todaySales=(sales||[]).filter(s=>s.date===TODAY&&!s.isDraft);
+  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY&&!s.isDraft);
   const cardSales=todaySales.filter(s=>s.payMethod==="Card").reduce((sum,s)=>sum+(s.cardAmount||s.total||0),0)
     +todaySales.filter(s=>s.payMethod==="Both").reduce((sum,s)=>sum+(s.cardAmount||0),0);
   const cashSales=todaySales.filter(s=>s.payMethod==="Cash").reduce((sum,s)=>sum+(s.total||0),0)
@@ -7346,7 +7346,7 @@ function SalesProgressBar({sales}){
 }
 
 function Dashboard({sales,items,license,lang="en"}){
-  const todaySales=sales.filter(s=>s.date===TODAY);
+  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY);
   const todayRevenue=todaySales.reduce((s,o)=>s+o.total,0);
   const todayVat=todaySales.reduce((s,o)=>s+o.vat,0);
   const qStatus=zatcaUtils.getQueueStatus();
@@ -7466,7 +7466,7 @@ function DashboardEditor({sales=[],items=[]}){
     setSaved(true);setTimeout(()=>setSaved(false),3000);
   }
   // Live values for the mini preview
-  const todaySales=sales.filter(s=>s.date===TODAY);
+  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY);
   const todayRevenue=todaySales.reduce((s,o)=>s+(o.total||0),0);
   const todayVat=todaySales.reduce((s,o)=>s+(o.vat||0),0);
   const qStatus=zatcaUtils.getQueueStatus();
@@ -9814,7 +9814,7 @@ function Transactions({sales,setSales,license,lang="en",autoSyncStatus=null,arch
       {filtered.length===0?<Card><div style={{textAlign:"center",padding:"40px 0",color:C.textMid}}><div style={{fontSize:40,marginBottom:12}}>🧾</div><div style={{fontSize:15,fontWeight:700}}>No orders yet</div></div></Card>
       :<Card><DataTable headers={["Invoice","Date","Time","Type","Method","Total","Status","Actions"]} rows={filtered.slice(0,100).map(s=>[<span style={{fontFamily:"monospace",fontSize:12,color:C.primary,fontWeight:700}}>{s.displayNumber||s.id}</span>,s.date,s.time,s.type,s.payMethod,<strong>{fmtSAR(s.total)}</strong>,<Badge color={s.status==="completed"?C.success:s.status==="voided"?C.danger:C.warning} bg={s.status==="completed"?C.successLight:s.status==="voided"?C.dangerLight:C.warningLight}>{s.status}</Badge>,<div style={{display:"flex",gap:4,flexWrap:"wrap"}}><Btn size="sm" variant="outline" onClick={()=>setKotPrompt(s)}>🖨️ Print</Btn>{s.status==="completed"&&<><Btn size="sm" variant="ghost" onClick={()=>{if(requiresApproval("sale.refund",license)){setPendingApproval({action:"sale.refund",onApproved:()=>setRefundTarget(s)});}else{setRefundTarget(s);}}}>Refund</Btn><Btn size="sm" variant="danger" onClick={()=>{if(requiresApproval("sale.void",license)){setPendingApproval({action:"sale.void",onApproved:()=>doVoid(s)});}else{if(confirm("Void?"))doVoid(s);}}}>Void</Btn><Btn size="sm" variant="ghost" onClick={()=>{setDebitTarget(s);setDebitReason("");setDebitAmount("");}}>Debit Note</Btn></>}<Btn size="sm" variant="outline" onClick={()=>setViewInvoice(s)}>👁️ View</Btn></div>])} emptyMsg="No orders found"/></Card>}
     </div>}
-    {tab==="payments"&&<Card><div style={{fontSize:15,fontWeight:700,marginBottom:16}}>Payment Summary (Today)</div>{["Cash","Card","Both"].map(method=>{const ms=sales.filter(s=>s.date===TODAY&&s.payMethod===method);return<div key={method} style={{display:"flex",justifyContent:"space-between",padding:"12px 0",borderBottom:`1px solid ${C.border}`}}><span style={{fontSize:14,fontWeight:600}}>{method}</span><div style={{textAlign:"right"}}><div style={{fontSize:16,fontWeight:700,color:C.primary}}>{fmtSAR(ms.reduce((s,o)=>s+o.total,0))}</div><div style={{fontSize:11,color:C.textLight}}>{ms.length} transactions</div></div></div>;})} </Card>}
+    {tab==="payments"&&<Card><div style={{fontSize:15,fontWeight:700,marginBottom:16}}>Payment Summary (Today)</div>{["Cash","Card","Both"].map(method=>{const ms=uniqueSalesById(sales).filter(s=>s.date===TODAY&&s.payMethod===method);return<div key={method} style={{display:"flex",justifyContent:"space-between",padding:"12px 0",borderBottom:`1px solid ${C.border}`}}><span style={{fontSize:14,fontWeight:600}}>{method}</span><div style={{textAlign:"right"}}><div style={{fontSize:16,fontWeight:700,color:C.primary}}>{fmtSAR(ms.reduce((s,o)=>s+o.total,0))}</div><div style={{fontSize:11,color:C.textLight}}>{ms.length} transactions</div></div></div>;})} </Card>}
     {tab==="kot"&&<Card><div style={{fontSize:15,fontWeight:700,marginBottom:16}}>KOT Log (Today)</div>{sales.filter(s=>s.date===TODAY).length===0?<div style={{textAlign:"center",padding:"30px 0",color:C.textMid}}><div style={{fontSize:32,marginBottom:8}}>🍽</div><div>No KOTs today</div></div>:<div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(210px,1fr))",gap:12}}>{sales.filter(s=>s.date===TODAY).slice().reverse().map(s=>(<div key={s.id} style={{border:"2px dashed #ccc",borderRadius:8,padding:14,fontFamily:"monospace",fontSize:12}}><div style={{fontWeight:700,marginBottom:6}}>{s.type}{s.table?` · T${s.table}`:""} · {s.time}</div>{(s.items||[]).slice(0,4).map((it,idx)=><div key={idx}>{it.qty}× {it.name}</div>)}<div style={{marginTop:6,fontSize:10,color:C.textLight}}>{s.id}</div></div>))}</div>}</Card>}
     {tab==="zatca"&&<Card>
       <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:16,flexWrap:"wrap"}}>
@@ -10008,7 +10008,7 @@ function Reports({sales,allSales,items,setSales,lang="en",license,archiveIndex={
   // only the part this device happens to be carrying. Reporting a month as
   // "0 orders" when it is sitting in Firestore is worse than saying nothing.
   const cloudGapFor=(from,to)=>cloudGapOf(allSalesData,archiveIndex,from,to);
-  const todaySales=(sales||[]).filter(s=>s.date===TODAY);
+  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY);
   const todayLog=dayLog[TODAY];
 
   // ── Custom Report: precise date+time range ─────────────────────────
