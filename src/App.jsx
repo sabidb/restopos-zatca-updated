@@ -2214,8 +2214,8 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.14.19";
-const APP_VERSION_FULL="RestoPOS v29.14.19 · ZATCA Phase 2";
+const APP_VERSION="v29.14.20";
+const APP_VERSION_FULL="RestoPOS v29.14.20 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
@@ -9676,6 +9676,12 @@ function Transactions({sales,setSales,license,lang="en",autoSyncStatus=null,arch
   },[sales,archiveIndex,dateFrom,dateTo,fetchCloudRange]);
   const transactionDataset=uniqueSalesById(sales||[]);
   const [kotPrompt,setKotPrompt]=useState(null);const [viewInvoice,setViewInvoice]=useState(null);
+  // Kitchen Order Tickets are a restaurant concept. Supermarket/hypermarket/
+  // integration tills have no kitchen (bizFeature("kot")===false), so they get
+  // no KOT tab, no KOT log, and the Print button reprints the invoice directly
+  // without asking about a kitchen copy.
+  const hasKot=bizFeature("kot",license);
+  const doReprint=(s)=>{ if(hasKot){ setKotPrompt(s); } else { try{ reprintReceipt(s,license); }catch(e){} } };
   const [debitTarget,setDebitTarget]=useState(null);const [debitReason,setDebitReason]=useState("");const [debitAmount,setDebitAmount]=useState("");const [debitBusy,setDebitBusy]=useState(false);
   // Manager-approval gate for void/refund. requiresApproval() is false unless
   // the active business type opts in, so existing types keep today's flow.
@@ -9735,7 +9741,7 @@ function Transactions({sales,setSales,license,lang="en",autoSyncStatus=null,arch
       <Modal title={`Invoice ${s.displayNumber||s.id}`} onClose={()=>setViewInvoice(null)} width={360}>
         <ReceiptPreview sale={s} license={license}/>
         <div style={{display:"flex",gap:8,marginTop:14}}>
-          <Btn variant="outline" style={{flex:1}} onClick={()=>{setViewInvoice(null);setKotPrompt(s);}}>🖨️ Print</Btn>
+          <Btn variant="outline" style={{flex:1}} onClick={()=>{setViewInvoice(null);doReprint(s);}}>🖨️ Print</Btn>
           <Btn variant="ghost" style={{flex:1}} onClick={()=>setViewInvoice(null)}>Close</Btn>
         </div>
       </Modal>
@@ -9833,17 +9839,17 @@ function Transactions({sales,setSales,license,lang="en",autoSyncStatus=null,arch
         {search&&<button onClick={()=>setSearch("")} style={{background:C.dangerLight,color:C.danger,border:"none",borderRadius:8,padding:"6px 12px",fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>✕ Clear</button>}
       </div>
     </Card>
-    <div style={{display:"flex",gap:8,marginBottom:20,flexWrap:"wrap"}}>{[["sales","💳 Sales"],["payments","💰 Payments"],["saved","💾 Saved Invoices"],["kot","🍽 KOT"],["zatca","⬛ ZATCA Invoices"]].map(([id,label])=><button key={id} onClick={()=>setTab(id)} style={{padding:"8px 16px",borderRadius:8,border:`1.5px solid ${tab===id?C.primary:C.border}`,background:tab===id?C.primaryLight:"#fff",color:tab===id?C.primary:C.textMid,fontFamily:"inherit",fontSize:13,fontWeight:600,cursor:"pointer"}}>{label}</button>)}</div>
+    <div style={{display:"flex",gap:8,marginBottom:20,flexWrap:"wrap"}}>{[["sales","💳 Sales"],["payments","💰 Payments"],["saved","💾 Saved Invoices"],...(hasKot?[["kot","🍽 KOT"]]:[]),["zatca","⬛ ZATCA Invoices"]].map(([id,label])=><button key={id} onClick={()=>setTab(id)} style={{padding:"8px 16px",borderRadius:8,border:`1.5px solid ${tab===id?C.primary:C.border}`,background:tab===id?C.primaryLight:"#fff",color:tab===id?C.primary:C.textMid,fontFamily:"inherit",fontSize:13,fontWeight:600,cursor:"pointer"}}>{label}</button>)}</div>
     {tab==="sales"&&<div style={{display:"flex",flexDirection:"column",gap:16}}>
       {!search&&<Card><CloudGapBar sales={transactionDataset} archiveIndex={archiveIndex} from={dateFrom} to={dateTo}
         fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} cloudError={cloudError}
         whatFollows="these figures" showComplete={false}/>
       <div style={{display:"flex",gap:12,alignItems:"flex-end",flexWrap:"wrap"}}><Inp label="From" value={dateFrom} onChange={setDateFrom} type="date"/><Inp label="To" value={dateTo} onChange={setDateTo} type="date"/><div style={{marginLeft:"auto"}}><div style={{fontSize:12,color:C.textMid}}>{reportable.length} completed orders · VAT: {fmtSAR(vat)}</div><div style={{fontSize:20,fontWeight:800,color:C.primary}}>{fmtSAR(total)}</div></div></div></Card>}
       {filtered.length===0?<Card><div style={{textAlign:"center",padding:"40px 0",color:C.textMid}}><div style={{fontSize:40,marginBottom:12}}>🧾</div><div style={{fontSize:15,fontWeight:700}}>No orders yet</div></div></Card>
-      :<Card><DataTable headers={["Invoice","Date","Time","Type","Method","Total","Status","Actions"]} rows={filtered.slice(0,100).map(s=>[<span style={{fontFamily:"monospace",fontSize:12,color:C.primary,fontWeight:700}}>{s.displayNumber||s.id}</span>,s.date,s.time,s.type,s.payMethod,<strong>{fmtSAR(s.total)}</strong>,<Badge color={s.status==="completed"?C.success:s.status==="voided"?C.danger:C.warning} bg={s.status==="completed"?C.successLight:s.status==="voided"?C.dangerLight:C.warningLight}>{s.status}</Badge>,<div style={{display:"flex",gap:4,flexWrap:"wrap"}}><Btn size="sm" variant="outline" onClick={()=>setKotPrompt(s)}>🖨️ Print</Btn>{s.status==="completed"&&<><Btn size="sm" variant="ghost" onClick={()=>{if(requiresApproval("sale.refund",license)){setPendingApproval({action:"sale.refund",onApproved:()=>setRefundTarget(s)});}else{setRefundTarget(s);}}}>Refund</Btn><Btn size="sm" variant="danger" onClick={()=>{if(requiresApproval("sale.void",license)){setPendingApproval({action:"sale.void",onApproved:()=>doVoid(s)});}else{if(confirm("Void?"))doVoid(s);}}}>Void</Btn><Btn size="sm" variant="ghost" onClick={()=>{setDebitTarget(s);setDebitReason("");setDebitAmount("");}}>Debit Note</Btn></>}<Btn size="sm" variant="outline" onClick={()=>setViewInvoice(s)}>👁️ View</Btn></div>])} emptyMsg="No orders found"/></Card>}
+      :<Card><DataTable headers={["Invoice","Date","Time","Type","Method","Total","Status","Actions"]} rows={filtered.slice(0,100).map(s=>[<span style={{fontFamily:"monospace",fontSize:12,color:C.primary,fontWeight:700}}>{s.displayNumber||s.id}</span>,s.date,s.time,s.type,s.payMethod,<strong>{fmtSAR(s.total)}</strong>,<Badge color={s.status==="completed"?C.success:s.status==="voided"?C.danger:C.warning} bg={s.status==="completed"?C.successLight:s.status==="voided"?C.dangerLight:C.warningLight}>{s.status}</Badge>,<div style={{display:"flex",gap:4,flexWrap:"wrap"}}><Btn size="sm" variant="outline" onClick={()=>doReprint(s)}>🖨️ Print</Btn>{s.status==="completed"&&<><Btn size="sm" variant="ghost" onClick={()=>{if(requiresApproval("sale.refund",license)){setPendingApproval({action:"sale.refund",onApproved:()=>setRefundTarget(s)});}else{setRefundTarget(s);}}}>Refund</Btn><Btn size="sm" variant="danger" onClick={()=>{if(requiresApproval("sale.void",license)){setPendingApproval({action:"sale.void",onApproved:()=>doVoid(s)});}else{if(confirm("Void?"))doVoid(s);}}}>Void</Btn><Btn size="sm" variant="ghost" onClick={()=>{setDebitTarget(s);setDebitReason("");setDebitAmount("");}}>Debit Note</Btn></>}<Btn size="sm" variant="outline" onClick={()=>setViewInvoice(s)}>👁️ View</Btn></div>])} emptyMsg="No orders found"/></Card>}
     </div>}
     {tab==="payments"&&<Card><div style={{fontSize:15,fontWeight:700,marginBottom:16}}>Payment Summary (Today)</div>{["Cash","Card","Both"].map(method=>{const ms=uniqueSalesById(sales).filter(s=>s.date===TODAY&&s.payMethod===method&&isCountableSale(s));return<div key={method} style={{display:"flex",justifyContent:"space-between",padding:"12px 0",borderBottom:`1px solid ${C.border}`}}><span style={{fontSize:14,fontWeight:600}}>{method}</span><div style={{textAlign:"right"}}><div style={{fontSize:16,fontWeight:700,color:C.primary}}>{fmtSAR(ms.reduce((s,o)=>s+o.total,0))}</div><div style={{fontSize:11,color:C.textLight}}>{ms.length} transactions</div></div></div>;})} </Card>}
-    {tab==="kot"&&<Card><div style={{fontSize:15,fontWeight:700,marginBottom:16}}>KOT Log (Today)</div>{sales.filter(s=>s.date===TODAY).length===0?<div style={{textAlign:"center",padding:"30px 0",color:C.textMid}}><div style={{fontSize:32,marginBottom:8}}>🍽</div><div>No KOTs today</div></div>:<div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(210px,1fr))",gap:12}}>{sales.filter(s=>s.date===TODAY).slice().reverse().map(s=>(<div key={s.id} style={{border:"2px dashed #ccc",borderRadius:8,padding:14,fontFamily:"monospace",fontSize:12}}><div style={{fontWeight:700,marginBottom:6}}>{s.type}{s.table?` · T${s.table}`:""} · {s.time}</div>{(s.items||[]).slice(0,4).map((it,idx)=><div key={idx}>{it.qty}× {it.name}</div>)}<div style={{marginTop:6,fontSize:10,color:C.textLight}}>{s.id}</div></div>))}</div>}</Card>}
+    {hasKot&&tab==="kot"&&<Card><div style={{fontSize:15,fontWeight:700,marginBottom:16}}>KOT Log (Today)</div>{sales.filter(s=>s.date===TODAY).length===0?<div style={{textAlign:"center",padding:"30px 0",color:C.textMid}}><div style={{fontSize:32,marginBottom:8}}>🍽</div><div>No KOTs today</div></div>:<div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(210px,1fr))",gap:12}}>{sales.filter(s=>s.date===TODAY).slice().reverse().map(s=>(<div key={s.id} style={{border:"2px dashed #ccc",borderRadius:8,padding:14,fontFamily:"monospace",fontSize:12}}><div style={{fontWeight:700,marginBottom:6}}>{s.type}{s.table?` · T${s.table}`:""} · {s.time}</div>{(s.items||[]).slice(0,4).map((it,idx)=><div key={idx}>{it.qty}× {it.name}</div>)}<div style={{marginTop:6,fontSize:10,color:C.textLight}}>{s.id}</div></div>))}</div>}</Card>}
     {tab==="zatca"&&<Card>
       <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:16,flexWrap:"wrap"}}>
         <div style={{width:36,height:36,background:C.zatcaLight,borderRadius:10,display:"flex",alignItems:"center",justifyContent:"center",fontSize:18}}>⬛</div>
@@ -10008,6 +10014,73 @@ function DailyReportsTab({allSales=[],license,fetchCloudRange=null}){
       setTimeout(()=>window.location.reload(),400);
     }catch(e){ setRebuilding(false); alert("⚠️ Rebuild failed: "+((e&&e.message)||e)); }
   };
+
+  // ── Reconcile two tills by hand, when the cloud cannot ──────────────
+  // Sales rung on cloned tills BEFORE the anti-collision fix share invoice IDs,
+  // so the id-keyed cloud archive kept only one of each clashing pair and no
+  // amount of syncing recovers the other. The data still exists on each till's
+  // own device, so let the owner carry it across directly: export every local
+  // sale on one till, import it on the other, and union the two — keeping BOTH
+  // sides of an ID clash (composite id+createdAt) so nothing is double-counted
+  // and nothing is dropped. Then Rebuild recomputes the figures to match.
+  const [merging,setMerging]=useState(false);
+  const _mergeInputRef=useRef(null);
+  const gatherAllLocalSales=()=>{
+    const all=[];
+    try{ all.push(...(LS.get("restopos_sales")||[])); }catch(_){}
+    try{ for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(k&&/^restopos_sales_\d{4}-\d{2}$/.test(k)){ try{ all.push(...(JSON.parse(localStorage.getItem(k)||"[]")||[])); }catch(_){} } } }catch(_){}
+    try{ all.push(...(LS.get("restopos_archived_sales")||[])); }catch(_){}
+    return uniqueSalesById(all);
+  };
+  const exportTillSales=()=>{
+    try{
+      const salesOut=gatherAllLocalSales();
+      const lic=(license||LS.get("restopos_license_v2")||{});
+      const payload={type:"restopos-sales-export",version:1,exportedAt:new Date().toISOString(),licenseKey:lic.licenseKey||"",count:salesOut.length,sales:salesOut};
+      const blob=new Blob([JSON.stringify(payload)],{type:"application/json"});
+      const url=URL.createObjectURL(blob);
+      const a=document.createElement("a"); a.href=url; a.download=`restopos-till-sales-${TODAY}.json`; a.click();
+      URL.revokeObjectURL(url);
+    }catch(e){ alert("Export failed: "+((e&&e.message)||e)); }
+  };
+  const importMergeTillSales=(file)=>{
+    if(!file)return;
+    const reader=new FileReader();
+    reader.onload=()=>{
+      try{
+        const parsed=JSON.parse(String(reader.result||"{}"));
+        const incoming=Array.isArray(parsed)?parsed:(parsed&&Array.isArray(parsed.sales)?parsed.sales:null);
+        if(!incoming){ alert("This file doesn't look like a RestoPOS sales export."); return; }
+        const lic=(license||LS.get("restopos_license_v2")||{});
+        if(parsed&&parsed.licenseKey&&lic.licenseKey&&parsed.licenseKey!==lic.licenseKey){
+          if(!confirm(`⚠️ This export is from a DIFFERENT license key (${parsed.licenseKey}) than this till (${lic.licenseKey}). Merging it mixes another business's sales in. Continue anyway?`))return;
+        }
+        if(!confirm(`Merge ${incoming.length} invoices from the other till into THIS device?\n\nIdentical invoices are ignored; genuinely different sales that happen to share an old invoice number are BOTH kept. This cannot be undone. Continue?`))return;
+        setMerging(true);
+        // Union keeps both sides of a cloned-till ID clash (composite id+createdAt).
+        const combined=uniqueSalesById([...gatherAllLocalSales(),...(incoming||[])]);
+        const sorted=combined.slice().sort((a,b)=>{
+          const ta=(a&&a.createdAt)||(((a&&a.date)||"")+" "+((a&&a.time)||""));
+          const tb=(b&&b.createdAt)||(((b&&b.date)||"")+" "+((b&&b.time)||""));
+          return String(ta).localeCompare(String(tb));
+        });
+        const recent=sorted.slice(-200);
+        const older=sorted.slice(0,-200);
+        // Rebuild the monthly buckets from the union (clear the old ones first).
+        const toRemove=[];
+        for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(k&&/^restopos_sales_\d{4}-\d{2}$/.test(k))toRemove.push(k); }
+        toRemove.forEach(k=>{ try{ localStorage.removeItem(k); }catch(_){} });
+        const byMonth={};
+        older.forEach(s=>{ const m=((s&&s.date)||"").slice(0,7); if(/^\d{4}-\d{2}$/.test(m)){ (byMonth[m]=byMonth[m]||[]).push(s);} else { recent.push(s); } });
+        Object.entries(byMonth).forEach(([m,arr])=>{ try{ localStorage.setItem(`restopos_sales_${m}`,JSON.stringify(arr)); }catch(_){} });
+        LS.set("restopos_sales",recent);
+        alert(`✅ Merged — this till now holds ${combined.length} invoices.\n\nReloading. Then tap "Rebuild reports" so the figures update, and do the same export→import on the other till.`);
+        setTimeout(()=>window.location.reload(),600);
+      }catch(e){ setMerging(false); alert("Import failed: "+((e&&e.message)||e)); }
+    };
+    reader.onerror=()=>{ alert("Could not read the file."); };
+    reader.readAsText(file);
+  };
   const inp={padding:"8px 10px",border:"1px solid #C5DCF5",borderRadius:8,fontSize:13,fontFamily:"inherit",color:"#111"};
   return (
     <Card>
@@ -10019,6 +10092,15 @@ function DailyReportsTab({allSales=[],license,fetchCloudRange=null}){
         </button>
       </div>
       <div style={{fontSize:12.5,color:"#6B7A8D",margin:"4px 0 12px"}}>Auto-saved for every day (00:00–23:59) with sales or purchases. Tap <strong>View</strong> to open, then print or <strong>Save as PDF</strong>. Totals, VAT and net VAT payable — no transaction list.<br/><span style={{color:"#B23A48"}}>Reports are frozen once saved. <strong>Rebuild reports</strong> pulls the complete cloud archive (every till's sales) and recomputes past days and End-of-Day records from it. Run it on either till once both are online.</span></div>
+      <div style={{background:"#FFF7F0",border:"1px solid #F0D2B8",borderRadius:10,padding:"12px 14px",marginBottom:14}}>
+        <div style={{fontSize:13,fontWeight:800,color:"#9A5A1A",marginBottom:4}}>🔁 Reconcile two tills (use only if Rebuild still can't make them match)</div>
+        <div style={{fontSize:11.5,color:"#8A6A4A",lineHeight:1.6,marginBottom:10}}>For a few old days, sales rung on two tills before the latest fix share invoice numbers, so the cloud kept only one copy and syncing can't recover the rest. Carry them across by hand: on each till tap <strong>Export</strong>, move the file to the other till (USB/email), tap <strong>Import &amp; merge</strong>, then <strong>Rebuild reports</strong>. Different sales that share an old number are both kept; identical ones aren't double-counted. Do it in <strong>both</strong> directions so both tills end up identical.</div>
+        <div style={{display:"flex",gap:10,flexWrap:"wrap"}}>
+          <button onClick={exportTillSales} style={{padding:"8px 14px",borderRadius:8,border:"1.5px solid #C77A2A",background:"#fff",color:"#B8651A",fontFamily:"inherit",fontSize:12.5,fontWeight:700,cursor:"pointer"}}>⬇️ Export this till's sales</button>
+          <button onClick={()=>_mergeInputRef.current&&_mergeInputRef.current.click()} disabled={merging} style={{padding:"8px 14px",borderRadius:8,border:"none",background:merging?"#d8b48a":"linear-gradient(135deg,#C77A2A,#9A5A1A)",color:"#fff",fontFamily:"inherit",fontSize:12.5,fontWeight:700,cursor:merging?"default":"pointer"}}>{merging?"Merging…":"⬆️ Import & merge a till's export"}</button>
+          <input ref={_mergeInputRef} type="file" accept="application/json,.json" style={{display:"none"}} onChange={e=>{const f=e.target.files&&e.target.files[0]; importMergeTillSales(f); try{e.target.value="";}catch(_){}}}/>
+        </div>
+      </div>
       <div style={{background:"#F3F7FB",border:"1px solid #D9E6F2",borderRadius:10,padding:"12px 14px",marginBottom:14}}>
         <div style={{fontSize:13,fontWeight:800,color:"#1A3A5C",marginBottom:8}}>📆 Custom timeline — any date range as one PDF</div>
         <div style={{display:"flex",gap:10,flexWrap:"wrap",alignItems:"flex-end"}}>
@@ -14158,7 +14240,7 @@ function FinancialReports({sales,items,license,lang="en",archiveIndex={},fetchCl
         const now=new Date();
         const qStart=new Date(now.getFullYear(),Math.floor(now.getMonth()/3)*3,1);
         const qStartDate=`${qStart.getFullYear()}-${String(qStart.getMonth()+1).padStart(2,"0")}-${String(qStart.getDate()).padStart(2,"0")}`;
-        const quarterSales=uniqueSalesById(allSalesData||sales||[]).filter(s=>s&&!s.isDraft&&(!s.status||s.status==="completed")&&s.date>=qStartDate&&s.date<=TODAY);
+        const quarterSales=uniqueSalesById(sales||[]).filter(s=>s&&!s.isDraft&&(!s.status||s.status==="completed")&&s.date>=qStartDate&&s.date<=TODAY);
         const quarterSalesBeforeVat=quarterSales.reduce((sum,s)=>sum+(Number(s.subtotal)||Math.max(0,(Number(s.total)||0)-(Number(s.vat)||0))),0);
         const quarterVat=quarterSales.reduce((sum,s)=>sum+(Number(s.vat)||0),0);
         // Monthly breakdown
@@ -14207,7 +14289,6 @@ function FinancialReports({sales,items,license,lang="en",archiveIndex={},fetchCl
               await ad(col(db,"vat_reports"),reportData);
             }catch(e){}
             localStorage.setItem("restopos_last_vat_report",JSON.stringify(reportData));
-            setFatooraPushed(true);
             alert(`✅ VAT period report complete.\n\nReported: ${successCount} invoices\nFailed: ${failCount} invoices\n\nCheck ZATCA History for details.`);
           }catch(e){alert("Submission failed: "+e.message);}
           setPushingFatoora(false);
