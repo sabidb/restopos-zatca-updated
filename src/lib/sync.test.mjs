@@ -1,7 +1,51 @@
 // Golden tests for src/lib/sync.js status tracking — run with: npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { initSync, syncKeyToFirestore, getSyncStatus, getPendingSyncQueue, retryPendingSync, SYNC_FIELD_BUDGET_BYTES } from "./sync.js";
+import { initSync, syncKeyToFirestore, getSyncStatus, getPendingSyncQueue, retryPendingSync, SYNC_FIELD_BUDGET_BYTES, slimSaleForSync, fitRecordsToBudget } from "./sync.js";
+
+test("slimSaleForSync strips heavy ZATCA artefacts but keeps financial fields", () => {
+  const sale = { id:"INV-1", total:100, vat:15, items:[{n:"x"}], status:"completed",
+    qr_string:"Q".repeat(600), signed_xml:"<x>".repeat(500), signed_qr_string:"z", invoice_hash:"h" };
+  const slim = slimSaleForSync(sale);
+  assert.equal(slim.qr_string, undefined);
+  assert.equal(slim.signed_xml, undefined);
+  assert.equal(slim.signed_qr_string, undefined);
+  assert.equal(slim.invoice_hash, undefined);
+  assert.equal(slim.total, 100);
+  assert.equal(slim.vat, 15);
+  assert.equal(slim.status, "completed");
+  assert.deepEqual(slim.items, [{n:"x"}]);
+  assert.equal(sale.qr_string.length, 600, "original object is not mutated");
+});
+
+test("fitRecordsToBudget keeps the most recent records within budget", () => {
+  const recs = Array.from({length:50},(_,i)=>({ id:"s"+i, blob:"y".repeat(1000),
+    createdAt:new Date(2026,10,1,0,0,i).toISOString() }));
+  const kept = fitRecordsToBudget(recs, 5000);
+  assert.ok(JSON.stringify(kept).length <= 5000, "fits budget");
+  assert.ok(kept.length>0 && kept.length<50, "dropped some, kept some");
+  const keptIds = new Set(kept.map(r=>r.id));
+  assert.ok(keptIds.has("s49"), "newest kept");
+  assert.ok(!keptIds.has("s0"), "oldest dropped");
+});
+
+test("an oversized SALES key is slimmed/trimmed and still written (not refused)", async () => {
+  let written=null;
+  const txHandles={ db:{}, doc:()=>({}), setDoc:async()=>{},
+    runTransaction:async(_db,cb)=>cb({ get:async()=>({exists:()=>false,data:()=>({})}),
+      set:(_ref,payload)=>{written=payload;} }) };
+  initSync(txHandles);
+  // ~300 fat sales (heavy qr_string each) — far over the field budget.
+  const fat=Array.from({length:300},(_,i)=>({ id:"INV-"+i, total:10, vat:1.3,
+    createdAt:new Date(2026,10,1,0,0,i).toISOString(), qr_string:"Q".repeat(1500) }));
+  await syncKeyToFirestore("LK","restopos_sales",fat);
+  assert.equal(getSyncStatus().restopos_sales.ok, true, "sales sync is not refused");
+  assert.ok(written && written.restopos_sales, "something was written");
+  const arr=JSON.parse(written.restopos_sales);
+  assert.ok(new TextEncoder().encode(written.restopos_sales).length <= SYNC_FIELD_BUDGET_BYTES, "within budget");
+  assert.ok(arr.every(s=>s.qr_string===undefined), "heavy fields stripped from cloud copy");
+  assert.ok(arr.length>0, "kept the most recent sales that fit");
+});
 
 // Minimal Firestore handle mocks (same shape initSync expects).
 const okHandles = { db: {}, doc: () => ({}), setDoc: async () => {} };
