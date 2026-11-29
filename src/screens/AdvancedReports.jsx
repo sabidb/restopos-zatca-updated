@@ -7,17 +7,21 @@ import { C } from "../lib/theme.js";
 import { fmtSAR } from "../lib/format.js";
 import { TODAY } from "../lib/date.js";
 import { Card, Btn, Badge, DataTable } from "../components/ui.jsx";
+import { uniqueSalesById, isCountableSale } from "../lib/dailyReport.js";
 
 export function AdvancedReports({sales,items}){
   const [tab,setTab]=useState("hourly");
-  const todaySales=sales.filter(s=>s.date===TODAY);
+  // One base for every figure: dedup cross-device copies and drop voided/
+  // refunded/draft sales, so these analytics agree with the dashboard & reports.
+  const base=uniqueSalesById(sales).filter(isCountableSale);
+  const todaySales=base.filter(s=>s.date===TODAY);
   const hourly=Array.from({length:24},(_,h)=>{const hrs=todaySales.filter(s=>parseInt(s.time?.slice(0,2)||"0")===h);return{hour:h,count:hrs.length,revenue:hrs.reduce((s,o)=>s+o.total,0)};});
   const peakHour=hourly.reduce((max,h)=>h.revenue>max.revenue?h:max,hourly[0]);
   const vatByMonth={};
-  sales.forEach(s=>{const ym=s.date?.slice(0,7)||"Unknown";if(!vatByMonth[ym])vatByMonth[ym]={month:ym,orders:0,revenue:0,vat:0};vatByMonth[ym].orders++;vatByMonth[ym].revenue+=s.subtotal||0;vatByMonth[ym].vat+=s.vat||0;});
+  base.forEach(s=>{const ym=s.date?.slice(0,7)||"Unknown";if(!vatByMonth[ym])vatByMonth[ym]={month:ym,orders:0,revenue:0,vat:0};vatByMonth[ym].orders++;vatByMonth[ym].revenue+=s.subtotal||0;vatByMonth[ym].vat+=s.vat||0;});
   const vatRows=Object.values(vatByMonth).sort((a,b)=>b.month.localeCompare(a.month));
   const byUser={};
-  sales.forEach(s=>{const u=s.cashier||s.user||"Unknown";if(!byUser[u])byUser[u]={user:u,count:0,revenue:0};byUser[u].count++;byUser[u].revenue+=s.total||0;});
+  base.forEach(s=>{const u=s.cashier||s.user||"Unknown";if(!byUser[u])byUser[u]={user:u,count:0,revenue:0};byUser[u].count++;byUser[u].revenue+=s.total||0;});
   const userRows=Object.values(byUser).sort((a,b)=>b.revenue-a.revenue);
   const maxRevenue=Math.max(...hourly.map(h=>h.revenue),1);
   return(
@@ -61,7 +65,7 @@ export function AdvancedReports({sales,items}){
           <strong style={{color:C.primary}}>{fmtSAR(r.revenue+r.vat)}</strong>
         ])}/>}
         <div style={{marginTop:16,padding:"12px 16px",background:C.zatcaLight,borderRadius:10,fontSize:13}}>
-          <strong style={{color:C.zatca}}>Total VAT Collected (all time): {fmtSAR(sales.reduce((s,o)=>s+o.vat,0))}</strong>
+          <strong style={{color:C.zatca}}>Total VAT Collected (all time): {fmtSAR(base.reduce((s,o)=>s+(o.vat||0),0))}</strong>
         </div>
       </Card>}
       {tab==="staff"&&<Card>
@@ -78,7 +82,7 @@ export function AdvancedReports({sales,items}){
         <div style={{fontSize:14,fontWeight:700,marginBottom:16}}>🏆 Top Items (All Time)</div>
         {(()=>{
           const itemMap={};
-          sales.forEach(s=>(s.items||[]).forEach(it=>{if(!itemMap[it.id])itemMap[it.id]={name:it.name,qty:0,revenue:0};itemMap[it.id].qty+=it.qty;itemMap[it.id].revenue+=it.qty*it.price;}));
+          base.forEach(s=>(s.items||[]).forEach(it=>{if(!itemMap[it.id])itemMap[it.id]={name:it.name,qty:0,revenue:0};itemMap[it.id].qty+=it.qty;itemMap[it.id].revenue+=it.qty*it.price;}));
           const ranked=Object.values(itemMap).sort((a,b)=>b.revenue-a.revenue).slice(0,15);
           return ranked.length===0?<div style={{textAlign:"center",padding:"32px 0",color:C.textLight}}>No items sold yet</div>
           :<DataTable headers={["#","Item","Units Sold","Revenue"]} rows={ranked.map((it,i)=>[

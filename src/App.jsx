@@ -40,7 +40,7 @@ import { initPOStore, setPurchaseOrdersLocal, loadPurchaseOrders } from "./lib/p
 import { initPurchaseCloud, setPurchaseCloudLicense, purchaseDocsCloud, purchaseOrdersCloud, mergeById } from "./lib/purchaseCloud.js";
 import { purchaseDocsToVatTx } from "./lib/vatBridge.js";
 import { signedAmounts as _purSignedAmounts, isInputVatRecoverable as _isInputVatRecoverable } from "./lib/purchases.js";
-import { buildDailyReport, datesWithActivity, dailyReportHTML, buildPeriodReport, periodReportHTML, uniqueSalesById } from "./lib/dailyReport.js";
+import { buildDailyReport, datesWithActivity, dailyReportHTML, buildPeriodReport, periodReportHTML, uniqueSalesById, isCountableSale } from "./lib/dailyReport.js";
 import { sha256HexSync } from "./lib/sha256.js";
 import { getLang, setLangStore, t, dir } from "./i18n/index.js";
 import { BUSINESS_TYPES, DEFAULT_BUSINESS_TYPE, getBusinessType, bizProfile, bizFeature, manualBillingEnabled, isSupermarket } from "./config/businessTypes.js";
@@ -2214,8 +2214,8 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.14.17";
-const APP_VERSION_FULL="RestoPOS v29.14.17 · ZATCA Phase 2";
+const APP_VERSION="v29.14.18";
+const APP_VERSION_FULL="RestoPOS v29.14.18 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
@@ -7342,7 +7342,7 @@ function SalesProgressBar({sales}){
   const pbSettings=LS.get("restopos_progressbar_settings")||{};
   if(!pbSettings.enabled||!pbSettings.goal)return null;
   const goal=pbSettings.goal||1;
-  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY&&!s.isDraft);
+  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY&&isCountableSale(s));
   const cardSales=todaySales.filter(s=>s.payMethod==="Card").reduce((sum,s)=>sum+(s.cardAmount||s.total||0),0)
     +todaySales.filter(s=>s.payMethod==="Both").reduce((sum,s)=>sum+(s.cardAmount||0),0);
   const cashSales=todaySales.filter(s=>s.payMethod==="Cash").reduce((sum,s)=>sum+(s.total||0),0)
@@ -7371,7 +7371,10 @@ function SalesProgressBar({sales}){
 }
 
 function Dashboard({sales,items,license,lang="en"}){
-  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY);
+  // Revenue/VAT/order tiles count only completed, non-draft sales — voided and
+  // refunded sales are reversed by credit notes and must not inflate the figures
+  // (matches the VAT engine + daily reports, so every screen agrees).
+  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY&&isCountableSale(s));
   const todayRevenue=todaySales.reduce((s,o)=>s+o.total,0);
   const todayVat=todaySales.reduce((s,o)=>s+o.vat,0);
   const qStatus=zatcaUtils.getQueueStatus();
@@ -7490,8 +7493,8 @@ function DashboardEditor({sales=[],items=[]}){
     if(lk)debouncedSync(lk,"restopos_dashboard_config",cfg);
     setSaved(true);setTimeout(()=>setSaved(false),3000);
   }
-  // Live values for the mini preview
-  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY);
+  // Live values for the mini preview — completed, non-draft sales only.
+  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY&&isCountableSale(s));
   const todayRevenue=todaySales.reduce((s,o)=>s+(o.total||0),0);
   const todayVat=todaySales.reduce((s,o)=>s+(o.vat||0),0);
   const qStatus=zatcaUtils.getQueueStatus();
@@ -9839,7 +9842,7 @@ function Transactions({sales,setSales,license,lang="en",autoSyncStatus=null,arch
       {filtered.length===0?<Card><div style={{textAlign:"center",padding:"40px 0",color:C.textMid}}><div style={{fontSize:40,marginBottom:12}}>🧾</div><div style={{fontSize:15,fontWeight:700}}>No orders yet</div></div></Card>
       :<Card><DataTable headers={["Invoice","Date","Time","Type","Method","Total","Status","Actions"]} rows={filtered.slice(0,100).map(s=>[<span style={{fontFamily:"monospace",fontSize:12,color:C.primary,fontWeight:700}}>{s.displayNumber||s.id}</span>,s.date,s.time,s.type,s.payMethod,<strong>{fmtSAR(s.total)}</strong>,<Badge color={s.status==="completed"?C.success:s.status==="voided"?C.danger:C.warning} bg={s.status==="completed"?C.successLight:s.status==="voided"?C.dangerLight:C.warningLight}>{s.status}</Badge>,<div style={{display:"flex",gap:4,flexWrap:"wrap"}}><Btn size="sm" variant="outline" onClick={()=>setKotPrompt(s)}>🖨️ Print</Btn>{s.status==="completed"&&<><Btn size="sm" variant="ghost" onClick={()=>{if(requiresApproval("sale.refund",license)){setPendingApproval({action:"sale.refund",onApproved:()=>setRefundTarget(s)});}else{setRefundTarget(s);}}}>Refund</Btn><Btn size="sm" variant="danger" onClick={()=>{if(requiresApproval("sale.void",license)){setPendingApproval({action:"sale.void",onApproved:()=>doVoid(s)});}else{if(confirm("Void?"))doVoid(s);}}}>Void</Btn><Btn size="sm" variant="ghost" onClick={()=>{setDebitTarget(s);setDebitReason("");setDebitAmount("");}}>Debit Note</Btn></>}<Btn size="sm" variant="outline" onClick={()=>setViewInvoice(s)}>👁️ View</Btn></div>])} emptyMsg="No orders found"/></Card>}
     </div>}
-    {tab==="payments"&&<Card><div style={{fontSize:15,fontWeight:700,marginBottom:16}}>Payment Summary (Today)</div>{["Cash","Card","Both"].map(method=>{const ms=uniqueSalesById(sales).filter(s=>s.date===TODAY&&s.payMethod===method);return<div key={method} style={{display:"flex",justifyContent:"space-between",padding:"12px 0",borderBottom:`1px solid ${C.border}`}}><span style={{fontSize:14,fontWeight:600}}>{method}</span><div style={{textAlign:"right"}}><div style={{fontSize:16,fontWeight:700,color:C.primary}}>{fmtSAR(ms.reduce((s,o)=>s+o.total,0))}</div><div style={{fontSize:11,color:C.textLight}}>{ms.length} transactions</div></div></div>;})} </Card>}
+    {tab==="payments"&&<Card><div style={{fontSize:15,fontWeight:700,marginBottom:16}}>Payment Summary (Today)</div>{["Cash","Card","Both"].map(method=>{const ms=uniqueSalesById(sales).filter(s=>s.date===TODAY&&s.payMethod===method&&isCountableSale(s));return<div key={method} style={{display:"flex",justifyContent:"space-between",padding:"12px 0",borderBottom:`1px solid ${C.border}`}}><span style={{fontSize:14,fontWeight:600}}>{method}</span><div style={{textAlign:"right"}}><div style={{fontSize:16,fontWeight:700,color:C.primary}}>{fmtSAR(ms.reduce((s,o)=>s+o.total,0))}</div><div style={{fontSize:11,color:C.textLight}}>{ms.length} transactions</div></div></div>;})} </Card>}
     {tab==="kot"&&<Card><div style={{fontSize:15,fontWeight:700,marginBottom:16}}>KOT Log (Today)</div>{sales.filter(s=>s.date===TODAY).length===0?<div style={{textAlign:"center",padding:"30px 0",color:C.textMid}}><div style={{fontSize:32,marginBottom:8}}>🍽</div><div>No KOTs today</div></div>:<div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(210px,1fr))",gap:12}}>{sales.filter(s=>s.date===TODAY).slice().reverse().map(s=>(<div key={s.id} style={{border:"2px dashed #ccc",borderRadius:8,padding:14,fontFamily:"monospace",fontSize:12}}><div style={{fontWeight:700,marginBottom:6}}>{s.type}{s.table?` · T${s.table}`:""} · {s.time}</div>{(s.items||[]).slice(0,4).map((it,idx)=><div key={idx}>{it.qty}× {it.name}</div>)}<div style={{marginTop:6,fontSize:10,color:C.textLight}}>{s.id}</div></div>))}</div>}</Card>}
     {tab==="zatca"&&<Card>
       <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:16,flexWrap:"wrap"}}>
@@ -9948,11 +9951,61 @@ function DailyReportsTab({allSales=[],license}){
     const f=from<=to?from:to, tt=from<=to?to:from;
     openHTML(periodReportHTML(buildPeriodReport(allSales,purch,f,tt),lic),doPrint);
   };
+  // Rebuild the FROZEN reports (saved daily snapshots, End-of-Day closed records
+  // and the day log) from the sales currently on THIS device. Daily snapshots and
+  // EOD closes are frozen once written, so a day that was closed while this till
+  // only had part of a multi-till account's sales stays wrong even after the data
+  // syncs — this recomputes them. Only correct if run AFTER a full sync on a till
+  // that holds every device's sales, so it is gated behind a clear warning.
+  const [rebuilding,setRebuilding]=useState(false);
+  const rebuildReports=()=>{
+    if(!confirm("Rebuild all saved Daily Reports and End-of-Day records from the sales currently on THIS device?\n\n⚠️ Do this ONLY after a full cloud sync, on a till that already holds every device's sales — otherwise it just re-freezes an incomplete figure. This cannot be undone. Continue?"))return;
+    setRebuilding(true);
+    try{
+      const purchNow=(()=>{try{return loadPurchaseInvoices()||[];}catch(_){return [];}})();
+      // 1) Daily report snapshots — recompute every past day from current sales.
+      const freshDaily={};
+      for(const date of datesWithActivity(allSales,purchNow)){
+        if(date>=TODAY) continue;
+        freshDaily[date]={...buildDailyReport(allSales,purchNow,date),savedAt:new Date().toISOString(),rebuiltAt:new Date().toISOString()};
+      }
+      LS.set("restopos_daily_reports",freshDaily);
+      // 2) End-of-Day closed records — recompute each period's figures within its
+      //    OWN stored boundaries (prevCloseTime → closeTime), preserving metadata.
+      const saleTs=s=>{ if(s&&s.createdAt){const t=new Date(s.createdAt).getTime();if(!isNaN(t))return t;} const dt=new Date(`${(s&&s.date)||""}T12:00:00`); return isNaN(dt.getTime())?0:dt.getTime(); };
+      const closed=LS.get("restopos_closed_days")||[];
+      const rebuiltClosed=closed.map(rec=>{
+        const closeTs=new Date(rec.closeTime||rec.closedAt||`${rec.date}T23:59:59`).getTime();
+        if(isNaN(closeTs))return rec; // cannot place this record in time — leave as-is
+        const startTs=rec.prevCloseTime?new Date(rec.prevCloseTime).getTime():0;
+        const ps=(allSales||[]).filter(s=>isCountableSale(s)&&saleTs(s)>startTs&&saleTs(s)<=closeTs);
+        const pay={Cash:0,Card:0,Both:0,Credit:0};
+        ps.forEach(s=>{ if(pay[s.payMethod]!=null)pay[s.payMethod]+=(s.total||0); });
+        return {...rec,orderCount:ps.length,revenue:ps.reduce((a,s)=>a+(s.total||0),0),vat:ps.reduce((a,s)=>a+(s.vat||0),0),payBreakdown:pay,rebuiltAt:new Date().toISOString()};
+      });
+      LS.set("restopos_closed_days",rebuiltClosed);
+      // 3) Day log — recompute each recorded day's figures from current sales.
+      const log=LS.get("restopos_daylog")||{};
+      for(const d of Object.keys(log)){
+        const ds=(allSales||[]).filter(s=>isCountableSale(s)&&s.date===d);
+        log[d]={...log[d],orderCount:ds.length,revenue:ds.reduce((a,s)=>a+(s.total||0),0),vat:ds.reduce((a,s)=>a+(s.vat||0),0)};
+      }
+      LS.set("restopos_daylog",log);
+      alert("✅ Reports rebuilt from the sales on this device. Reloading…");
+      setTimeout(()=>window.location.reload(),400);
+    }catch(e){ setRebuilding(false); alert("⚠️ Rebuild failed: "+((e&&e.message)||e)); }
+  };
   const inp={padding:"8px 10px",border:"1px solid #C5DCF5",borderRadius:8,fontSize:13,fontFamily:"inherit",color:"#111"};
   return (
     <Card>
-      <div style={{fontSize:16,fontWeight:800,color:"#1A3A5C"}}>📄 Daily Reports</div>
-      <div style={{fontSize:12.5,color:"#6B7A8D",margin:"4px 0 12px"}}>Auto-saved for every day (00:00–23:59) with sales or purchases. Tap <strong>View</strong> to open, then print or <strong>Save as PDF</strong>. Totals, VAT and net VAT payable — no transaction list.</div>
+      <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:10,flexWrap:"wrap"}}>
+        <div style={{fontSize:16,fontWeight:800,color:"#1A3A5C"}}>📄 Daily Reports</div>
+        <button onClick={rebuildReports} disabled={rebuilding} title="Recompute all saved daily reports and End-of-Day records from the sales on this device. Run only after a full sync."
+          style={{padding:"7px 12px",borderRadius:8,border:"1.5px solid #B23A48",background:rebuilding?"#f3dadd":"#fff",color:"#B23A48",fontFamily:"inherit",fontSize:12,fontWeight:700,cursor:rebuilding?"default":"pointer"}}>
+          {rebuilding?"Rebuilding…":"🔄 Rebuild reports"}
+        </button>
+      </div>
+      <div style={{fontSize:12.5,color:"#6B7A8D",margin:"4px 0 12px"}}>Auto-saved for every day (00:00–23:59) with sales or purchases. Tap <strong>View</strong> to open, then print or <strong>Save as PDF</strong>. Totals, VAT and net VAT payable — no transaction list.<br/><span style={{color:"#B23A48"}}>Reports are frozen once saved. After a full cross-till sync, use <strong>Rebuild reports</strong> to recompute past days and End-of-Day records from the reconciled sales.</span></div>
       <div style={{background:"#F3F7FB",border:"1px solid #D9E6F2",borderRadius:10,padding:"12px 14px",marginBottom:14}}>
         <div style={{fontSize:13,fontWeight:800,color:"#1A3A5C",marginBottom:8}}>📆 Custom timeline — any date range as one PDF</div>
         <div style={{display:"flex",gap:10,flexWrap:"wrap",alignItems:"flex-end"}}>
@@ -10023,7 +10076,9 @@ function Reports({sales,allSales,items,setSales,lang="en",license,archiveIndex={
   const closedDays=LS.get("restopos_closed_days")||[];
   const paperWidth=(LS.get("restopos_invoice_format")?.paperWidth||"80mm");
   const allSalesData=uniqueSalesById(allSales||sales||[]);
-  const filtered=allSalesData.filter(s=>s.date>=dateFrom&&s.date<=dateTo&&!s.isDraft);
+  // Report figures exclude voided/refunded sales (reversed by credit notes) so
+  // they match the VAT engine and daily reports — one revenue definition app-wide.
+  const filtered=allSalesData.filter(s=>s.date>=dateFrom&&s.date<=dateTo&&isCountableSale(s));
 
   // ── What this range is missing ──────────────────────────────────────
   //
@@ -10033,7 +10088,7 @@ function Reports({sales,allSales,items,setSales,lang="en",license,archiveIndex={
   // only the part this device happens to be carrying. Reporting a month as
   // "0 orders" when it is sitting in Firestore is worse than saying nothing.
   const cloudGapFor=(from,to)=>cloudGapOf(allSalesData,archiveIndex,from,to);
-  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY);
+  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY&&isCountableSale(s));
   const todayLog=dayLog[TODAY];
 
   // ── Custom Report: precise date+time range ─────────────────────────
@@ -10198,7 +10253,8 @@ function Reports({sales,allSales,items,setSales,lang="en",license,archiveIndex={
     }
     const known=new Set((allSalesData||[]).map(x=>x&&x.id));
     const merged=[...(allSalesData||[]),...extra.filter(x=>x&&x.id&&!known.has(x.id))];
-    const filtered=merged.filter(s=>s.date>=dateFrom&&s.date<=dateTo&&!s.isDraft);
+    // Exclude voided/refunded so the export totals match every on-screen figure.
+    const filtered=merged.filter(s=>s.date>=dateFrom&&s.date<=dateTo&&isCountableSale(s));
     const bom="\uFEFF";
     const esc=v=>`"${String(v||"").replace(/"/g,'""')}"`;
     let rows=[];
@@ -10362,7 +10418,7 @@ ${_brandingHTML({...REPORT_DEFAULTS,...(LS.get("restopos_report_format")||{})})}
     // ALL non-draft sales whose timestamp is after the last close and up to now.
     // Pull from allSalesData (active + archived) so nothing in a skipped day is missed.
     const periodSales=(allSalesData||[]).filter(s=>{
-      if(s.isDraft)return false;
+      if(!isCountableSale(s))return false; // completed, non-draft only (no voided/refunded)
       const ts=saleTs(s);
       return ts>periodStartTs && ts<=closeTs;
     }).sort((a,b)=>saleTs(a)-saleTs(b));
@@ -10521,7 +10577,7 @@ ${_brandingHTML({...REPORT_DEFAULTS,...(LS.get("restopos_report_format")||{})})}
         const saleTs=s=>{if(s.createdAt){const t=new Date(s.createdAt).getTime();if(!isNaN(t))return t;}const dt=new Date(`${s.date||""}T12:00:00`);return isNaN(dt.getTime())?0:dt.getTime();};
         const periodStartTs=prevClose?new Date(prevClose.closeTime||prevClose.closedAt||`${prevClose.date}T23:59:59`).getTime():0;
         const closeTs=Date.now();
-        const periodSales=(allSalesData||[]).filter(s=>!s.isDraft&&saleTs(s)>periodStartTs&&saleTs(s)<=closeTs);
+        const periodSales=(allSalesData||[]).filter(s=>isCountableSale(s)&&saleTs(s)>periodStartTs&&saleTs(s)<=closeTs);
         const dateSet=Array.from(new Set(periodSales.map(s=>s.date).filter(Boolean))).sort();
         const isMultiDay=dateSet.length>1;
         const pRevenue=periodSales.reduce((s,o)=>s+(o.total||0),0);
@@ -10871,7 +10927,14 @@ ${_brandingHTML({...REPORT_DEFAULTS,...(LS.get("restopos_report_format")||{})})}
               <input value={txSearch} onChange={e=>setTxSearch(e.target.value)}
                 placeholder="🔍 Search invoice #, customer name, payment method, item..."
                 style={{width:"100%",padding:"9px 12px",border:`1px solid ${C.border}`,borderRadius:8,fontSize:13,fontFamily:"inherit"}}/>
-              <div style={{fontSize:11,color:C.textMid,marginTop:6}}>{txFiltered.length} invoices found · {fmtSAR(txFiltered.reduce((s,o)=>s+o.total,0))}</div>
+              {(()=>{
+                // The LIST below still shows voided/refunded rows (with their status
+                // badge) so they can be viewed/reprinted — but the money total counts
+                // only completed sales, so it agrees with the dashboard, reports and VAT.
+                const txCountable=txFiltered.filter(isCountableSale);
+                const excluded=txFiltered.length-txCountable.length;
+                return <div style={{fontSize:11,color:C.textMid,marginTop:6}}>{txFiltered.length} invoices found · {fmtSAR(txCountable.reduce((s,o)=>s+(o.total||0),0))}{excluded>0?` · ${excluded} voided/refunded excluded from total`:""}</div>;
+              })()}
               <CloudGapBar sales={allSalesData} archiveIndex={archiveIndex} from={txFrom} to={txTo}
                 fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} cloudError={cloudError}
                 whatFollows="this search" showComplete={false} style={{marginTop:9,marginBottom:0}}/>
@@ -11202,7 +11265,7 @@ function Tools({sales,items,setItems}){
       <button onClick={handleRefresh} title="Refresh / Reload App" style={{marginLeft:"auto",padding:"8px 16px",borderRadius:8,border:`1.5px solid ${C.info}`,background:C.infoLight,color:C.info,fontFamily:"inherit",fontSize:13,fontWeight:700,cursor:"pointer",display:"flex",alignItems:"center",gap:6}}>🔄 Refresh</button>
       {refreshMsg&&<span style={{fontSize:12,color:C.success,fontWeight:600}}>{refreshMsg}</span>}
     </div>
-    {tab==="export"&&<div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:16}}>{[{icon:"📅",title:"Today's Sales",action:()=>exportCSV(sales.filter(s=>s.date===TODAY).map(s=>({id:s.id,date:s.date,time:s.time,type:s.type,total:s.total,vat:s.vat})),"sales-today.csv")},{icon:"📦",title:"Menu & Stock",action:()=>exportCSV(items.map(it=>({name:it.name,category:it.category,price:it.price,cost:it.cost,stock:it.stock})),"menu-stock.csv")},{icon:"📊",title:"Tax Summary",action:()=>exportCSV([{subtotal:sales.reduce((s,o)=>s+o.subtotal,0).toFixed(2),vat:sales.reduce((s,o)=>s+o.vat,0).toFixed(2),total:sales.reduce((s,o)=>s+o.total,0).toFixed(2)}],"tax-summary.csv")}].map(({icon,title,action})=><Card key={title} style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}><div style={{display:"flex",gap:12,alignItems:"center"}}><span style={{fontSize:26}}>{icon}</span><div style={{fontSize:14,fontWeight:700}}>{title}</div></div><Btn size="sm" variant="outline" onClick={action}>Export</Btn></Card>)}</div>}
+    {tab==="export"&&<div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:16}}>{[{icon:"📅",title:"Today's Sales",action:()=>exportCSV(uniqueSalesById(sales).filter(s=>s.date===TODAY&&isCountableSale(s)).map(s=>({id:s.id,date:s.date,time:s.time,type:s.type,total:s.total,vat:s.vat})),"sales-today.csv")},{icon:"📦",title:"Menu & Stock",action:()=>exportCSV(items.map(it=>({name:it.name,category:it.category,price:it.price,cost:it.cost,stock:it.stock})),"menu-stock.csv")},{icon:"📊",title:"Tax Summary",action:()=>{const tx=uniqueSalesById(sales).filter(isCountableSale);exportCSV([{subtotal:tx.reduce((s,o)=>s+(o.subtotal||0),0).toFixed(2),vat:tx.reduce((s,o)=>s+(o.vat||0),0).toFixed(2),total:tx.reduce((s,o)=>s+(o.total||0),0).toFixed(2)}],"tax-summary.csv");}}].map(({icon,title,action})=><Card key={title} style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}><div style={{display:"flex",gap:12,alignItems:"center"}}><span style={{fontSize:26}}>{icon}</span><div style={{fontSize:14,fontWeight:700}}>{title}</div></div><Btn size="sm" variant="outline" onClick={action}>Export</Btn></Card>)}</div>}
     {tab==="prices"&&<Card style={{maxWidth:480}}><div style={{fontSize:15,fontWeight:700,marginBottom:16}}>Bulk Price Update</div><div style={{display:"flex",flexDirection:"column",gap:14}}><Sel label="Category" value={bulkCat} onChange={setBulkCat} options={cats}/><Inp label="Change %" value={bulkPct} onChange={setBulkPct} type="number" placeholder="+10 or -5"/><Btn variant="accent" disabled={!bulkPct} onClick={()=>{const pct=parseFloat(bulkPct);setItems(prev=>prev.map(it=>(bulkCat==="All"||it.category===bulkCat)?{...it,price:parseFloat((it.price*(1+pct/100)).toFixed(2))}:it));alert("Prices updated!");setBulkPct("");}}>Apply</Btn></div></Card>}
     {tab==="backup"&&<Card style={{maxWidth:480}}><div style={{fontSize:15,fontWeight:700,marginBottom:14}}>Backup Data</div><Btn onClick={()=>{const backup={timestamp:new Date().toISOString(),items,sales:sales.slice(-200)};const blob=new Blob([JSON.stringify(backup,null,2)],{type:"application/json"});const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download=`restopos-backup-${TODAY}.json`;a.click();}}>💾 Download Backup</Btn></Card>}
     {tab==="system"&&<Card style={{maxWidth:560}}>
@@ -13902,7 +13965,9 @@ function FinancialReports({sales,items,license,lang="en",archiveIndex={},fetchCl
       return true;
     });
   }
-  const fSales=filterByPeriod(sales);
+  // Dedup cross-device copies and exclude voided/refunded/draft sales so P&L
+  // revenue, VAT and COGS match the dashboard, reports and VAT engine.
+  const fSales=filterByPeriod(uniqueSalesById(sales)).filter(isCountableSale);
   const fExp=filterByPeriod(expenses);
   const revenue=fSales.reduce((s,o)=>s+(o.total||0),0);
   const vatCollected=fSales.reduce((s,o)=>s+(o.vat||0),0);
@@ -14866,7 +14931,7 @@ function ShiftManager({sales,currentUser,lang="en"}){
   }
   function endShift(){
     if(!activeShift)return;
-    const shiftSales=sales.filter(s=>new Date(s.date+"T"+(s.time||"00:00")).getTime()>=new Date(activeShift.startTime).getTime());
+    const shiftSales=sales.filter(s=>isCountableSale(s)&&new Date(s.date+"T"+(s.time||"00:00")).getTime()>=new Date(activeShift.startTime).getTime());
     const revenue=shiftSales.reduce((s,o)=>s+o.total,0);
     const expenses=LS.get("restopos_expenses")||[];
     const shiftExpenses=expenses.filter(e=>new Date(e.date).getTime()>=new Date(activeShift.startTime).setHours(0,0,0,0));
@@ -14933,7 +14998,7 @@ function ShiftManager({sales,currentUser,lang="en"}){
     const w=window.open("","_blank","width=800,height=900");if(w){w.document.write(html);w.document.close();}
   }
   const shiftDuration=activeShift?Math.floor((Date.now()-new Date(activeShift.startTime).getTime())/60000):0;
-  const shiftSales=activeShift?sales.filter(s=>new Date(s.date+"T"+(s.time||"00:00")).getTime()>=new Date(activeShift.startTime).getTime()):[];
+  const shiftSales=activeShift?sales.filter(s=>isCountableSale(s)&&new Date(s.date+"T"+(s.time||"00:00")).getTime()>=new Date(activeShift.startTime).getTime()):[];
   const shiftVat=shiftSales.reduce((s,o)=>s+(o.vat||0),0);
   const payMethods=["Cash","Card","Both"];
   return(
@@ -15923,7 +15988,7 @@ function AccountingExport({sales,items}){
   const [dateTo,setDateTo]=useState(TODAY);
   const [format,setFormat]=useState("quickbooks");
   const [exported,setExported]=useState(false);
-  function filteredSales(){return sales.filter(s=>s.date>=dateFrom&&s.date<=dateTo);}
+  function filteredSales(){return uniqueSalesById(sales).filter(s=>s.date>=dateFrom&&s.date<=dateTo&&isCountableSale(s));}
   function exportQuickBooks(){
     const rows=filteredSales();
     if(rows.length===0){alert("No sales in selected date range.");return;}
@@ -16007,7 +16072,7 @@ function ScheduledReports({sales,items}){
   }
   function removeSchedule(id){setSchedules(prev=>{const u=prev.filter(s=>s.id!==id);localStorage.setItem("restopos_report_schedules",JSON.stringify(u));return u;});}
   function previewAndDownload(type){
-    const today=TODAY;const todaySales=sales.filter(s=>s.date===today);
+    const today=TODAY;const todaySales=uniqueSalesById(sales).filter(s=>s.date===today&&isCountableSale(s));
     const revenue=todaySales.reduce((s,o)=>s+(o.total||0),0);
     const vat=todaySales.reduce((s,o)=>s+(o.vat||0),0);
     const csv=["Date,Orders,Revenue,VAT,Net",`${today},${todaySales.length},${revenue.toFixed(2)},${vat.toFixed(2)},${(revenue-vat).toFixed(2)}`].join("\n");
@@ -18333,6 +18398,9 @@ export default function App(){
   // land here on demand. This is a deliberate push-then-pull the cashier
   // triggers, NOT a live concurrent merge (that is a separate data-model change).
   const [syncState,setSyncState]=useState(()=>{try{return{busy:false,at:JSON.parse(localStorage.getItem("restopos_last_sync")||"null"),msg:""};}catch(e){return{busy:false,at:null,msg:""};}});
+  // Throttle the auto-sync that runs when a report screen opens, so navigating
+  // between report tabs doesn't fire a cloud round-trip every time.
+  const _reportSyncAtRef=useRef(0);
   async function doManualSync(){
     if(syncState.busy)return;
     const lk=license?.licenseKey||LS.get("restopos_license_v2")?.licenseKey;
@@ -18362,6 +18430,54 @@ export default function App(){
       setTimeout(()=>setSyncState(s=>({...s,msg:""})),3500);
     }
   }
+  // ── Auto-sync before a report is generated ──────────────────────────
+  // Reports (daily reports, P&L, the ZATCA VAT engine) read whatever this
+  // device holds locally. On a multi-till account each device only has its own
+  // sales until a sync reconciles them, so a report opened without syncing first
+  // shows a per-device figure that mismatches the other till. So when a report
+  // screen opens we pull+merge the cloud (gaining the other tills' sales without
+  // losing ours), push our merged state back, then refresh the sales state in
+  // place (no page reload) so the report recomputes on the reconciled data.
+  //
+  // Safe no-op offline / pre-login, and throttled so tab-switching is cheap.
+  // Depends on sales sync actually working — if the oversize block is in force
+  // (pre-slim-sync build) there is nothing to pull; that fix ships alongside.
+  async function autoSyncForReports(){
+    const lk=license?.licenseKey||LS.get("restopos_license_v2")?.licenseKey;
+    if(!lk||!isOnline||syncState.busy)return;
+    const now=Date.now();
+    if(now-_reportSyncAtRef.current<15000)return; // throttle: at most once per 15s
+    _reportSyncAtRef.current=now;
+    setSyncState(s=>({...s,busy:true,msg:"Syncing latest sales…"}));
+    try{
+      // 1) PULL + MERGE — union this device's records with the cloud.
+      await restoreFromFirestore(lk);
+      // 2) PUSH the merged local state back so the other tills converge too.
+      for(const k of SYNC_KEYS){
+        let raw; try{ raw=localStorage.getItem(k); }catch(e){ raw=null; }
+        if(raw==null) continue;
+        try{ await syncKeyToFirestore(lk,k,JSON.parse(raw)); }catch(e){ /* one bad key must not stop the rest */ }
+      }
+      // 3) Refresh in place so every report recomputes on the reconciled data —
+      //    _setSales re-renders the prop-driven screens; the event re-reads the
+      //    VAT engine (which keys off "restopos-sales-change").
+      try{ _setSales(LS.get("restopos_sales")||[]); }catch(e){}
+      try{ window.dispatchEvent(new Event("restopos-sales-change")); }catch(e){}
+      const iso=new Date().toISOString();
+      try{ localStorage.setItem("restopos_last_sync",JSON.stringify(iso)); }catch(e){}
+      setSyncState({busy:false,at:iso,msg:"Reports up to date ✓"});
+      setTimeout(()=>setSyncState(s=>({...s,msg:""})),2000);
+    }catch(e){
+      setSyncState(s=>({...s,busy:false,msg:""}));
+    }
+  }
+  // Run the reconcile whenever a report screen is opened, BEFORE its figures are
+  // read, so two tills on one account never show mismatched report totals.
+  useEffect(()=>{
+    if(screen==="reports"||screen==="financials"||screen==="vat"){ autoSyncForReports(); }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[screen]);
+
   // Short "x min ago" label for the Sync button's last-synced time.
   function _syncAgo(iso){
     if(!iso) return "never";

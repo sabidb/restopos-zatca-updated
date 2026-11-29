@@ -6,8 +6,48 @@
 // after the Firestore db is created, before any screen can render.
 // ═══════════════════════════════════════════════════════════════════
 let _db=null,_doc=null,_setDoc=null,_runTransaction=null;
-import { mergeRecordsById, isRecordArrayKey } from "./syncMerge.js";
+import { mergeRecordsById, isRecordArrayKey, recordEditTime } from "./syncMerge.js";
 export function initSync({db,doc,setDoc,runTransaction}){_db=db;_doc=doc;_setDoc=setDoc;_runTransaction=runTransaction;}
+
+// ── Sales payload slimming ─────────────────────────────────────────
+// restopos_sales (and the monthly restopos_sales_YYYY-MM buckets) back up to a
+// single Firestore field capped at MAX_SYNC_FIELD_BYTES. A sale object carries
+// heavy ZATCA artefacts — the QR string, signed/cleared UBL XML, hashes and the
+// ECDSA signature/key — that can run to several KB each. ~200 of them blows the
+// field budget, and the whole sales backup is then refused: two tills stop
+// exchanging sales and their totals diverge (the real cause of the mismatch).
+//
+// These artefacts are NOT needed for cross-device TOTALS, lists or reprints: the
+// per-invoice cloud archive (cloudArchive.js) holds the signed originals, and a
+// Phase-1 QR regenerates deterministically from the invoice fields. So the copy
+// we SEND to the shared field is slimmed of them. The originating device keeps
+// its full local copy untouched (slimming is applied only to the sync payload).
+const isSalesKey=(key)=>key==="restopos_sales"||/^restopos_sales_\d{4}-\d{2}$/.test(String(key||""));
+const SALE_HEAVY_FIELDS=["qr_string","qr","signed_qr_string","signed_xml","cleared_xml","clearedXml","ublXml","xml","legalXml","invoice_hash","invoice_hash_base64","signed_invoice_hash","ecdsa_signature","ecdsa_public_key"];
+export function slimSaleForSync(sale){
+  if(!sale||typeof sale!=="object")return sale;
+  let copy=null;
+  for(const f of SALE_HEAVY_FIELDS){ if(f in sale){ if(!copy)copy={...sale}; delete copy[f]; } }
+  return copy||sale;
+}
+const slimSalesArray=(arr)=>Array.isArray(arr)?arr.map(slimSaleForSync):arr;
+
+/** Keep the most-recently-edited records whose JSON fits within `budget` bytes.
+ *  Older records stay in local storage, the monthly buckets and the per-invoice
+ *  archive, so nothing is lost — the shared field simply never exceeds the budget
+ *  and sync is never refused outright. */
+export function fitRecordsToBudget(records,budget){
+  const arr=Array.isArray(records)?records:[];
+  const enc=new TextEncoder();
+  if(enc.encode(JSON.stringify(arr)).length<=budget)return arr;
+  const ordered=arr.slice().sort((a,b)=>recordEditTime(b)-recordEditTime(a)); // newest first
+  const kept=[];
+  for(const r of ordered){
+    kept.push(r);
+    if(enc.encode(JSON.stringify(kept)).length>budget){ kept.pop(); break; }
+  }
+  return kept;
+}
 
 const _syncTimers={};
 const PENDING_SYNC_KEY="restopos_sync_pending_v1";
@@ -102,9 +142,15 @@ export async function syncKeyToFirestore(licenseKey,key,data){
   }
   updateQueueEntry(licenseKey,key,{blocked:false,reason:null,lastError:null});
   try{
-    const json=JSON.stringify(data);
+    // Sales keys are slimmed of heavy ZATCA artefacts before sync (see
+    // slimSaleForSync); the originating device keeps its full local copy.
+    const salesKey=isSalesKey(key);
+    const payload=salesKey?slimSalesArray(data):data;
+    const json=JSON.stringify(payload);
     const size=new TextEncoder().encode(json).length;
-    if(size>MAX_SYNC_FIELD_BYTES){
+    if(size>MAX_SYNC_FIELD_BYTES && !salesKey){
+      // Non-sales keys have no safe slim/trim, so refusing is still correct —
+      // syncing them would push client_data past Firestore's 1 MiB doc limit.
       const message=`Payload ${size} bytes exceeds ${MAX_SYNC_FIELD_BYTES}-byte field budget`;
       _syncStatus[key]={key,ok:false,reason:"oversize",message,sizeBytes:size,budgetBytes:MAX_SYNC_FIELD_BYTES,at:new Date().toISOString()};
       updateQueueEntry(licenseKey,key,{blocked:true,reason:"oversize",lastError:message,attempts:(readQueue()[queueId(licenseKey,key)]?.attempts||0)+1,lastAttemptAt:new Date().toISOString()});
@@ -119,6 +165,7 @@ export async function syncKeyToFirestore(licenseKey,key,data){
     }
     const docRef=_doc(_db,"client_data",licenseKey);
     const updatedAt=new Date().toISOString();
+    let writtenSize=size;
     // Merge record arrays transactionally to prevent concurrent tills from
     // replacing one another with stale local snapshots.
     if(_runTransaction && isRecordArrayKey(key)){
@@ -127,16 +174,23 @@ export async function syncKeyToFirestore(licenseKey,key,data){
         const cloudRaw=snap.exists()?snap.data()?.[key]:null;
         let cloudParsed=[];
         try{cloudParsed=cloudRaw?JSON.parse(cloudRaw):[];}catch(_){cloudParsed=[];}
-        const merged=mergeRecordsById(Array.isArray(data)?data:[],Array.isArray(cloudParsed)?cloudParsed:[]);
+        let merged=mergeRecordsById(Array.isArray(payload)?payload:[],Array.isArray(cloudParsed)?cloudParsed:[]);
+        if(salesKey){
+          // Keep the shared field within budget by retaining the most recent
+          // sales that fit; older ones remain in local storage, the monthly
+          // buckets and the per-invoice archive, so sync is never refused.
+          merged=fitRecordsToBudget(merged,MAX_SYNC_FIELD_BYTES);
+        }
         const mergedJson=JSON.stringify(merged);
         const mergedSize=new TextEncoder().encode(mergedJson).length;
         if(mergedSize>MAX_SYNC_FIELD_BYTES)throw new Error(`Merged ${key} exceeds sync budget (${mergedSize} bytes)`);
+        writtenSize=mergedSize;
         tx.set(docRef,{[key]:mergedJson,[`${key}_updatedAt`]:updatedAt,licenseKey,lastSyncAt:updatedAt},{merge:true});
       });
     }else{
       await _setDoc(docRef,{[key]:json,[`${key}_updatedAt`]:updatedAt,licenseKey,lastSyncAt:updatedAt},{merge:true});
     }
-    _syncStatus[key]={key,ok:true,sizeBytes:size,at:new Date().toISOString()};
+    _syncStatus[key]={key,ok:true,sizeBytes:writtenSize,at:new Date().toISOString()};
     removeQueueEntry(licenseKey,key);
   }catch(e){
     // Durable local queue keeps this key retryable across reloads/offline periods.
