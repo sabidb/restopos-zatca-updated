@@ -9951,11 +9951,61 @@ function DailyReportsTab({allSales=[],license}){
     const f=from<=to?from:to, tt=from<=to?to:from;
     openHTML(periodReportHTML(buildPeriodReport(allSales,purch,f,tt),lic),doPrint);
   };
+  // Rebuild the FROZEN reports (saved daily snapshots, End-of-Day closed records
+  // and the day log) from the sales currently on THIS device. Daily snapshots and
+  // EOD closes are frozen once written, so a day that was closed while this till
+  // only had part of a multi-till account's sales stays wrong even after the data
+  // syncs — this recomputes them. Only correct if run AFTER a full sync on a till
+  // that holds every device's sales, so it is gated behind a clear warning.
+  const [rebuilding,setRebuilding]=useState(false);
+  const rebuildReports=()=>{
+    if(!confirm("Rebuild all saved Daily Reports and End-of-Day records from the sales currently on THIS device?\n\n⚠️ Do this ONLY after a full cloud sync, on a till that already holds every device's sales — otherwise it just re-freezes an incomplete figure. This cannot be undone. Continue?"))return;
+    setRebuilding(true);
+    try{
+      const purchNow=(()=>{try{return loadPurchaseInvoices()||[];}catch(_){return [];}})();
+      // 1) Daily report snapshots — recompute every past day from current sales.
+      const freshDaily={};
+      for(const date of datesWithActivity(allSales,purchNow)){
+        if(date>=TODAY) continue;
+        freshDaily[date]={...buildDailyReport(allSales,purchNow,date),savedAt:new Date().toISOString(),rebuiltAt:new Date().toISOString()};
+      }
+      LS.set("restopos_daily_reports",freshDaily);
+      // 2) End-of-Day closed records — recompute each period's figures within its
+      //    OWN stored boundaries (prevCloseTime → closeTime), preserving metadata.
+      const saleTs=s=>{ if(s&&s.createdAt){const t=new Date(s.createdAt).getTime();if(!isNaN(t))return t;} const dt=new Date(`${(s&&s.date)||""}T12:00:00`); return isNaN(dt.getTime())?0:dt.getTime(); };
+      const closed=LS.get("restopos_closed_days")||[];
+      const rebuiltClosed=closed.map(rec=>{
+        const closeTs=new Date(rec.closeTime||rec.closedAt||`${rec.date}T23:59:59`).getTime();
+        if(isNaN(closeTs))return rec; // cannot place this record in time — leave as-is
+        const startTs=rec.prevCloseTime?new Date(rec.prevCloseTime).getTime():0;
+        const ps=(allSales||[]).filter(s=>isCountableSale(s)&&saleTs(s)>startTs&&saleTs(s)<=closeTs);
+        const pay={Cash:0,Card:0,Both:0,Credit:0};
+        ps.forEach(s=>{ if(pay[s.payMethod]!=null)pay[s.payMethod]+=(s.total||0); });
+        return {...rec,orderCount:ps.length,revenue:ps.reduce((a,s)=>a+(s.total||0),0),vat:ps.reduce((a,s)=>a+(s.vat||0),0),payBreakdown:pay,rebuiltAt:new Date().toISOString()};
+      });
+      LS.set("restopos_closed_days",rebuiltClosed);
+      // 3) Day log — recompute each recorded day's figures from current sales.
+      const log=LS.get("restopos_daylog")||{};
+      for(const d of Object.keys(log)){
+        const ds=(allSales||[]).filter(s=>isCountableSale(s)&&s.date===d);
+        log[d]={...log[d],orderCount:ds.length,revenue:ds.reduce((a,s)=>a+(s.total||0),0),vat:ds.reduce((a,s)=>a+(s.vat||0),0)};
+      }
+      LS.set("restopos_daylog",log);
+      alert("✅ Reports rebuilt from the sales on this device. Reloading…");
+      setTimeout(()=>window.location.reload(),400);
+    }catch(e){ setRebuilding(false); alert("⚠️ Rebuild failed: "+((e&&e.message)||e)); }
+  };
   const inp={padding:"8px 10px",border:"1px solid #C5DCF5",borderRadius:8,fontSize:13,fontFamily:"inherit",color:"#111"};
   return (
     <Card>
-      <div style={{fontSize:16,fontWeight:800,color:"#1A3A5C"}}>📄 Daily Reports</div>
-      <div style={{fontSize:12.5,color:"#6B7A8D",margin:"4px 0 12px"}}>Auto-saved for every day (00:00–23:59) with sales or purchases. Tap <strong>View</strong> to open, then print or <strong>Save as PDF</strong>. Totals, VAT and net VAT payable — no transaction list.</div>
+      <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:10,flexWrap:"wrap"}}>
+        <div style={{fontSize:16,fontWeight:800,color:"#1A3A5C"}}>📄 Daily Reports</div>
+        <button onClick={rebuildReports} disabled={rebuilding} title="Recompute all saved daily reports and End-of-Day records from the sales on this device. Run only after a full sync."
+          style={{padding:"7px 12px",borderRadius:8,border:"1.5px solid #B23A48",background:rebuilding?"#f3dadd":"#fff",color:"#B23A48",fontFamily:"inherit",fontSize:12,fontWeight:700,cursor:rebuilding?"default":"pointer"}}>
+          {rebuilding?"Rebuilding…":"🔄 Rebuild reports"}
+        </button>
+      </div>
+      <div style={{fontSize:12.5,color:"#6B7A8D",margin:"4px 0 12px"}}>Auto-saved for every day (00:00–23:59) with sales or purchases. Tap <strong>View</strong> to open, then print or <strong>Save as PDF</strong>. Totals, VAT and net VAT payable — no transaction list.<br/><span style={{color:"#B23A48"}}>Reports are frozen once saved. After a full cross-till sync, use <strong>Rebuild reports</strong> to recompute past days and End-of-Day records from the reconciled sales.</span></div>
       <div style={{background:"#F3F7FB",border:"1px solid #D9E6F2",borderRadius:10,padding:"12px 14px",marginBottom:14}}>
         <div style={{fontSize:13,fontWeight:800,color:"#1A3A5C",marginBottom:8}}>📆 Custom timeline — any date range as one PDF</div>
         <div style={{display:"flex",gap:10,flexWrap:"wrap",alignItems:"flex-end"}}>
