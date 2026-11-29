@@ -2214,8 +2214,8 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.14.17";
-const APP_VERSION_FULL="RestoPOS v29.14.17 · ZATCA Phase 2";
+const APP_VERSION="v29.14.18";
+const APP_VERSION_FULL="RestoPOS v29.14.18 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
