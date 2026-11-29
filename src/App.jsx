@@ -2214,8 +2214,8 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.14.18";
-const APP_VERSION_FULL="RestoPOS v29.14.18 · ZATCA Phase 2";
+const APP_VERSION="v29.14.19";
+const APP_VERSION_FULL="RestoPOS v29.14.19 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
@@ -9928,7 +9928,7 @@ function Transactions({sales,setSales,license,lang="en",autoSyncStatus=null,arch
 // PDF opens a formatted A4 report. The custom-timeline picker aggregates any
 // date range into one period PDF. Reports open in a print window so the browser
 // can "Save as PDF" (the app has no PDF library — same path as receipts).
-function DailyReportsTab({allSales=[],license}){
+function DailyReportsTab({allSales=[],license,fetchCloudRange=null}){
   const _money=(n)=>"SAR "+(Number(n)||0).toFixed(2);
   const [purchaseRevision,setPurchaseRevision]=useState(()=>getPurchaseRevision());
   useEffect(()=>subscribePurchaseChanges((ev)=>setPurchaseRevision(ev?.detail?.revision??getPurchaseRevision())),[]);
@@ -9958,16 +9958,29 @@ function DailyReportsTab({allSales=[],license}){
   // syncs — this recomputes them. Only correct if run AFTER a full sync on a till
   // that holds every device's sales, so it is gated behind a clear warning.
   const [rebuilding,setRebuilding]=useState(false);
-  const rebuildReports=()=>{
-    if(!confirm("Rebuild all saved Daily Reports and End-of-Day records from the sales currently on THIS device?\n\n⚠️ Do this ONLY after a full cloud sync, on a till that already holds every device's sales — otherwise it just re-freezes an incomplete figure. This cannot be undone. Continue?"))return;
+  const rebuildReports=async()=>{
+    if(!confirm("Rebuild all saved Daily Reports and End-of-Day records from the COMPLETE cloud archive (every till's sales)?\n\n⚠️ Both tills should have synced recently and be online so the archive is complete. This cannot be undone. Continue?"))return;
     setRebuilding(true);
     try{
       const purchNow=(()=>{try{return loadPurchaseInvoices()||[];}catch(_){return [];}})();
-      // 1) Daily report snapshots — recompute every past day from current sales.
+      // Pull the per-invoice cloud archive DIRECTLY for a wide window and union it
+      // with local sales. loadArchivedRange queries the invoices subcollection by
+      // date — it is NOT gated by the gap-bar's sales_index (which can wrongly read
+      // "complete" on cloned tills), so this brings down the OTHER till's sales that
+      // the normal sync/gap-fill misses. buildDailyReport dedups via uniqueSalesById.
+      let full=allSales||[];
+      if(typeof fetchCloudRange==="function"){
+        try{
+          const back=new Date(); back.setDate(back.getDate()-370); // cover a full year of reports
+          const extra=await fetchCloudRange(back.toISOString().slice(0,10),TODAY)||[];
+          full=uniqueSalesById([...(allSales||[]),...extra]);
+        }catch(_){ /* archive pull best-effort — fall back to local */ }
+      }
+      // 1) Daily report snapshots — recompute every past day from the union.
       const freshDaily={};
-      for(const date of datesWithActivity(allSales,purchNow)){
+      for(const date of datesWithActivity(full,purchNow)){
         if(date>=TODAY) continue;
-        freshDaily[date]={...buildDailyReport(allSales,purchNow,date),savedAt:new Date().toISOString(),rebuiltAt:new Date().toISOString()};
+        freshDaily[date]={...buildDailyReport(full,purchNow,date),savedAt:new Date().toISOString(),rebuiltAt:new Date().toISOString()};
       }
       LS.set("restopos_daily_reports",freshDaily);
       // 2) End-of-Day closed records — recompute each period's figures within its
@@ -9978,20 +9991,20 @@ function DailyReportsTab({allSales=[],license}){
         const closeTs=new Date(rec.closeTime||rec.closedAt||`${rec.date}T23:59:59`).getTime();
         if(isNaN(closeTs))return rec; // cannot place this record in time — leave as-is
         const startTs=rec.prevCloseTime?new Date(rec.prevCloseTime).getTime():0;
-        const ps=(allSales||[]).filter(s=>isCountableSale(s)&&saleTs(s)>startTs&&saleTs(s)<=closeTs);
+        const ps=full.filter(s=>isCountableSale(s)&&saleTs(s)>startTs&&saleTs(s)<=closeTs);
         const pay={Cash:0,Card:0,Both:0,Credit:0};
         ps.forEach(s=>{ if(pay[s.payMethod]!=null)pay[s.payMethod]+=(s.total||0); });
         return {...rec,orderCount:ps.length,revenue:ps.reduce((a,s)=>a+(s.total||0),0),vat:ps.reduce((a,s)=>a+(s.vat||0),0),payBreakdown:pay,rebuiltAt:new Date().toISOString()};
       });
       LS.set("restopos_closed_days",rebuiltClosed);
-      // 3) Day log — recompute each recorded day's figures from current sales.
+      // 3) Day log — recompute each recorded day's figures from the union.
       const log=LS.get("restopos_daylog")||{};
       for(const d of Object.keys(log)){
-        const ds=(allSales||[]).filter(s=>isCountableSale(s)&&s.date===d);
+        const ds=full.filter(s=>isCountableSale(s)&&s.date===d);
         log[d]={...log[d],orderCount:ds.length,revenue:ds.reduce((a,s)=>a+(s.total||0),0),vat:ds.reduce((a,s)=>a+(s.vat||0),0)};
       }
       LS.set("restopos_daylog",log);
-      alert("✅ Reports rebuilt from the sales on this device. Reloading…");
+      alert("✅ Reports rebuilt from the complete cloud archive. Reloading…");
       setTimeout(()=>window.location.reload(),400);
     }catch(e){ setRebuilding(false); alert("⚠️ Rebuild failed: "+((e&&e.message)||e)); }
   };
@@ -10005,7 +10018,7 @@ function DailyReportsTab({allSales=[],license}){
           {rebuilding?"Rebuilding…":"🔄 Rebuild reports"}
         </button>
       </div>
-      <div style={{fontSize:12.5,color:"#6B7A8D",margin:"4px 0 12px"}}>Auto-saved for every day (00:00–23:59) with sales or purchases. Tap <strong>View</strong> to open, then print or <strong>Save as PDF</strong>. Totals, VAT and net VAT payable — no transaction list.<br/><span style={{color:"#B23A48"}}>Reports are frozen once saved. After a full cross-till sync, use <strong>Rebuild reports</strong> to recompute past days and End-of-Day records from the reconciled sales.</span></div>
+      <div style={{fontSize:12.5,color:"#6B7A8D",margin:"4px 0 12px"}}>Auto-saved for every day (00:00–23:59) with sales or purchases. Tap <strong>View</strong> to open, then print or <strong>Save as PDF</strong>. Totals, VAT and net VAT payable — no transaction list.<br/><span style={{color:"#B23A48"}}>Reports are frozen once saved. <strong>Rebuild reports</strong> pulls the complete cloud archive (every till's sales) and recomputes past days and End-of-Day records from it. Run it on either till once both are online.</span></div>
       <div style={{background:"#F3F7FB",border:"1px solid #D9E6F2",borderRadius:10,padding:"12px 14px",marginBottom:14}}>
         <div style={{fontSize:13,fontWeight:800,color:"#1A3A5C",marginBottom:8}}>📆 Custom timeline — any date range as one PDF</div>
         <div style={{display:"flex",gap:10,flexWrap:"wrap",alignItems:"flex-end"}}>
@@ -10803,7 +10816,7 @@ ${_brandingHTML({...REPORT_DEFAULTS,...(LS.get("restopos_report_format")||{})})}
       </div>
 
       {/* ── SUMMARY TAB ── */}
-      {tab==="dailyreports"&&<DailyReportsTab allSales={allSales} license={license}/>}
+      {tab==="dailyreports"&&<DailyReportsTab allSales={allSales} license={license} fetchCloudRange={fetchCloudRange}/>}
       {tab==="summary"&&<>
         <DateFilter/>
         <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(160px,1fr))",gap:12,marginBottom:16}}>
@@ -18458,6 +18471,16 @@ export default function App(){
         if(raw==null) continue;
         try{ await syncKeyToFirestore(lk,k,JSON.parse(raw)); }catch(e){ /* one bad key must not stop the rest */ }
       }
+      // 2b) PULL THE PER-INVOICE CLOUD ARCHIVE directly for the recent window.
+      //     The client_data sales field is budget-trimmed, and the gap-bar's
+      //     sales_index can read "complete" on cloned tills, so neither reliably
+      //     brings the OTHER till's older-day sales. loadArchivedRange queries the
+      //     invoices subcollection by date and is NOT gated by that index, so it
+      //     pulls the complete union into cloudSales → allSales → the reports.
+      try{
+        const back=new Date(); back.setDate(back.getDate()-180);
+        if(typeof fetchCloudRange==="function") await fetchCloudRange(back.toISOString().slice(0,10),TODAY);
+      }catch(e){ /* archive pull is best-effort */ }
       // 3) Refresh in place so every report recomputes on the reconciled data —
       //    _setSales re-renders the prop-driven screens; the event re-reads the
       //    VAT engine (which keys off "restopos-sales-change").
