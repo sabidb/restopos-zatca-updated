@@ -18348,6 +18348,9 @@ export default function App(){
   // land here on demand. This is a deliberate push-then-pull the cashier
   // triggers, NOT a live concurrent merge (that is a separate data-model change).
   const [syncState,setSyncState]=useState(()=>{try{return{busy:false,at:JSON.parse(localStorage.getItem("restopos_last_sync")||"null"),msg:""};}catch(e){return{busy:false,at:null,msg:""};}});
+  // Throttle the auto-sync that runs when a report screen opens, so navigating
+  // between report tabs doesn't fire a cloud round-trip every time.
+  const _reportSyncAtRef=useRef(0);
   async function doManualSync(){
     if(syncState.busy)return;
     const lk=license?.licenseKey||LS.get("restopos_license_v2")?.licenseKey;
@@ -18377,6 +18380,54 @@ export default function App(){
       setTimeout(()=>setSyncState(s=>({...s,msg:""})),3500);
     }
   }
+  // ── Auto-sync before a report is generated ──────────────────────────
+  // Reports (daily reports, P&L, the ZATCA VAT engine) read whatever this
+  // device holds locally. On a multi-till account each device only has its own
+  // sales until a sync reconciles them, so a report opened without syncing first
+  // shows a per-device figure that mismatches the other till. So when a report
+  // screen opens we pull+merge the cloud (gaining the other tills' sales without
+  // losing ours), push our merged state back, then refresh the sales state in
+  // place (no page reload) so the report recomputes on the reconciled data.
+  //
+  // Safe no-op offline / pre-login, and throttled so tab-switching is cheap.
+  // Depends on sales sync actually working — if the oversize block is in force
+  // (pre-slim-sync build) there is nothing to pull; that fix ships alongside.
+  async function autoSyncForReports(){
+    const lk=license?.licenseKey||LS.get("restopos_license_v2")?.licenseKey;
+    if(!lk||!isOnline||syncState.busy)return;
+    const now=Date.now();
+    if(now-_reportSyncAtRef.current<15000)return; // throttle: at most once per 15s
+    _reportSyncAtRef.current=now;
+    setSyncState(s=>({...s,busy:true,msg:"Syncing latest sales…"}));
+    try{
+      // 1) PULL + MERGE — union this device's records with the cloud.
+      await restoreFromFirestore(lk);
+      // 2) PUSH the merged local state back so the other tills converge too.
+      for(const k of SYNC_KEYS){
+        let raw; try{ raw=localStorage.getItem(k); }catch(e){ raw=null; }
+        if(raw==null) continue;
+        try{ await syncKeyToFirestore(lk,k,JSON.parse(raw)); }catch(e){ /* one bad key must not stop the rest */ }
+      }
+      // 3) Refresh in place so every report recomputes on the reconciled data —
+      //    _setSales re-renders the prop-driven screens; the event re-reads the
+      //    VAT engine (which keys off "restopos-sales-change").
+      try{ _setSales(LS.get("restopos_sales")||[]); }catch(e){}
+      try{ window.dispatchEvent(new Event("restopos-sales-change")); }catch(e){}
+      const iso=new Date().toISOString();
+      try{ localStorage.setItem("restopos_last_sync",JSON.stringify(iso)); }catch(e){}
+      setSyncState({busy:false,at:iso,msg:"Reports up to date ✓"});
+      setTimeout(()=>setSyncState(s=>({...s,msg:""})),2000);
+    }catch(e){
+      setSyncState(s=>({...s,busy:false,msg:""}));
+    }
+  }
+  // Run the reconcile whenever a report screen is opened, BEFORE its figures are
+  // read, so two tills on one account never show mismatched report totals.
+  useEffect(()=>{
+    if(screen==="reports"||screen==="financials"||screen==="vat"){ autoSyncForReports(); }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[screen]);
+
   // Short "x min ago" label for the Sync button's last-synced time.
   function _syncAgo(iso){
     if(!iso) return "never";
