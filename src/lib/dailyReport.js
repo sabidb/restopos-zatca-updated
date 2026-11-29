@@ -11,26 +11,40 @@
 // ═══════════════════════════════════════════════════════════════════
 import { vatFromInclusiveRaw } from "./tax.js";
 import { signedAmounts, recoverablePortion } from "./purchases.js";
+import { collapseKey, recordEditTime } from "./syncMerge.js";
 
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const sum = (arr, f) => (arr || []).reduce((s, x) => s + (Number(f(x)) || 0), 0);
 
-/** Deduplicate duplicate copies of a sale archived and synced from multiple devices. */
-export function uniqueSalesById(sales = []) {
-  const byId = new Map();
-  const noId = [];
-  const time = (s) => { const t = Date.parse(s?.syncUpdatedAt || s?.lastModifiedAt || s?.modifiedAt || s?.updatedAt || s?.createdAt || ""); return Number.isFinite(t) ? t : 0; };
-  for (const sale of sales || []) {
-    if (!sale || sale.id == null || sale.id === "") { noId.push(sale); continue; }
-    const key = String(sale.id), prev = byId.get(key);
-    if (!prev || time(sale) > time(prev)) byId.set(key, sale);
-  }
-  return [...byId.values(), ...noId];
+// collapseKey + recordEditTime are defined once in syncMerge.js (the canonical
+// id-collapse point) and re-exported here so reports and the live screens share
+// exactly the same de-dup identity.
+export { collapseKey, recordEditTime };
+
+/** A countable sale for revenue/VAT totals: a non-draft sale that is completed
+ *  (or has no status). Voided and refunded sales are reversed by credit notes and
+ *  must NOT count toward revenue/VAT — the one policy, shared by every total. */
+export function isCountableSale(s) {
+  return !!s && !s.isDraft && (!s.status || s.status === "completed");
 }
 
-/** A completed, non-draft sale dated on `dateStr`. */
+/** Deduplicate duplicate copies of a sale archived and synced from multiple
+ *  devices, WITHOUT dropping two distinct sales that collided on a cloned-till id
+ *  (see collapseKey). */
+export function uniqueSalesById(sales = []) {
+  const byKey = new Map();
+  const noId = [];
+  for (const sale of sales || []) {
+    if (!sale || sale.id == null || sale.id === "") { noId.push(sale); continue; }
+    const key = collapseKey(sale), prev = byKey.get(key);
+    if (!prev || recordEditTime(sale) > recordEditTime(prev)) byKey.set(key, sale);
+  }
+  return [...byKey.values(), ...noId];
+}
+
+/** A countable (completed, non-draft) sale dated on `dateStr`. */
 function isDaySale(s, dateStr) {
-  return s && s.date === dateStr && (!s.status || s.status === "completed") && !s.isDraft;
+  return s && s.date === dateStr && isCountableSale(s);
 }
 
 /**
@@ -101,7 +115,7 @@ export function buildDailyReport(sales = [], purchaseDocs = [], dateStr) {
 /** Distinct dates (newest first) that have any completed sale or purchase. */
 export function datesWithActivity(sales = [], purchaseDocs = []) {
   const set = new Set();
-  (sales || []).forEach((s) => { if (s && typeof s.date === "string" && (!s.status || s.status === "completed") && !s.isDraft) set.add(s.date); });
+  (sales || []).forEach((s) => { if (s && typeof s.date === "string" && isCountableSale(s)) set.add(s.date); });
   (purchaseDocs || []).forEach((d) => { const dt = String((d && d.invoiceDate) || "").slice(0, 10); if (/^\d{4}-\d{2}-\d{2}$/.test(dt)) set.add(dt); });
   return [...set].sort().reverse();
 }

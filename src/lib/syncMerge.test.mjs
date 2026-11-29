@@ -1,6 +1,39 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mergeRecordsById, isRecordArrayKey, resolveKeyOnRestore } from "./syncMerge.js";
+import { mergeRecordsById, isRecordArrayKey, resolveKeyOnRestore, collapseKey } from "./syncMerge.js";
+
+test("cloned-till collision: two DISTINCT sales sharing an id both survive", () => {
+  // Two tills cloned from one device mint the same id for different sales. They
+  // differ by createdAt (rung up at different instants). The old id-only union
+  // dropped one (the lost-sale + decreasing-total bug); both must now survive.
+  const tillA = [{ id: "INV-AB12-1", total: 100, createdAt: "2026-11-28T09:00:00.000Z" }];
+  const tillB = [{ id: "INV-AB12-1", total: 40, createdAt: "2026-11-28T14:30:00.000Z" }];
+  const m = mergeRecordsById(tillA, tillB);
+  assert.equal(m.length, 2, "both distinct sales kept");
+  assert.equal(m.reduce((s, r) => s + r.total, 0), 140, "total counts both, does not shrink to 40");
+});
+
+test("true duplicate copy (same id + createdAt) still collapses to newest", () => {
+  const born = "2026-11-28T09:00:00.000Z";
+  const local = [{ id: "INV-AB12-1", total: 100, createdAt: born, status: "completed", syncUpdatedAt: "2026-11-28T09:00:00.000Z" }];
+  const cloud = [{ id: "INV-AB12-1", total: 100, createdAt: born, status: "voided", syncUpdatedAt: "2026-11-28T10:00:00.000Z" }];
+  const m = mergeRecordsById(local, cloud);
+  assert.equal(m.length, 1, "same sale, one row");
+  assert.equal(m[0].status, "voided", "latest version wins");
+});
+
+test("collision fix is idempotent/stable across re-merges", () => {
+  const a = { id: "X", total: 100, createdAt: "2026-11-28T09:00:00.000Z" };
+  const b = { id: "X", total: 40, createdAt: "2026-11-28T14:30:00.000Z" };
+  const once = mergeRecordsById([a], [b]);
+  const twice = mergeRecordsById(once, once);
+  assert.equal(twice.length, 2, "re-merging the merged array does not drop the loser");
+});
+
+test("collapseKey separates distinct createdAt, groups legacy no-createdAt by id", () => {
+  assert.notEqual(collapseKey({ id: "X", createdAt: "a" }), collapseKey({ id: "X", createdAt: "b" }));
+  assert.equal(collapseKey({ id: "X" }), collapseKey({ id: "X" }));
+});
 
 test("union keeps records unique to each side (no data loss)", () => {
   const local = [{ id: 1 }, { id: 2 }, { id: 3 }];

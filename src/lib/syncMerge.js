@@ -33,9 +33,30 @@ export function isRecordArrayKey(key) {
   return RECORD_ARRAY_KEYS.has(key) || /^restopos_sales_\d{4}-\d{2}$/.test(String(key || ""));
 }
 
-function recTime(r) {
+/** Epoch ms of a record's most recent edit. */
+export function recordEditTime(r) {
   const t = Date.parse(r?.syncUpdatedAt || r?.lastModifiedAt || r?.modifiedAt || r?.updatedAt || r?.createdAt || (r?.date ? r.date + " " + (r.time || "") : "") || "");
   return Number.isFinite(t) ? t : 0;
+}
+const recTime = recordEditTime;
+
+/**
+ * A stable collapse key for de-duplicating records by identity.
+ *
+ * Keying on `id` ALONE loses data when two cloned tills (a second device set up
+ * by copying the first) inherit the same invoice prefix+counter and mint the
+ * SAME id for DIFFERENT records: an id-only union keeps "newest wins" and
+ * silently DROPS one real record, then persists the collapsed array back — "the
+ * cloud overwrote the loser everywhere". `createdAt` is stamped once at creation
+ * and never changes on later edits, so two DISTINCT records that collide on id
+ * have different createdAt and BOTH survive, while true duplicate copies /
+ * versions of the SAME record (same id + createdAt) still collapse to newest.
+ * Records without createdAt fall back to id-only grouping (legacy behaviour).
+ */
+export function collapseKey(r) {
+  const id = r == null || r.id == null ? "" : String(r.id);
+  const born = r && r.createdAt != null ? String(r.createdAt) : "";
+  return id + "\u0000" + born;
 }
 
 /**
@@ -53,7 +74,9 @@ export function mergeRecordsById(localArr, cloudArr) {
 
   const take = (r) => {
     if (r && r.id != null && r.id !== "") {
-      const k = String(r.id);
+      // Composite key (id + createdAt) so two distinct records that collided on a
+      // cloned-till id are both kept, instead of one silently overwriting the other.
+      const k = collapseKey(r);
       const prev = byId.get(k);
       // Preserve local on timestamp ties: a cloud copy with no reliable edit timestamp
       // must not overwrite a local edit merely because it was processed second.

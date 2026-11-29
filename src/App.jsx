@@ -40,7 +40,7 @@ import { initPOStore, setPurchaseOrdersLocal, loadPurchaseOrders } from "./lib/p
 import { initPurchaseCloud, setPurchaseCloudLicense, purchaseDocsCloud, purchaseOrdersCloud, mergeById } from "./lib/purchaseCloud.js";
 import { purchaseDocsToVatTx } from "./lib/vatBridge.js";
 import { signedAmounts as _purSignedAmounts, isInputVatRecoverable as _isInputVatRecoverable } from "./lib/purchases.js";
-import { buildDailyReport, datesWithActivity, dailyReportHTML, buildPeriodReport, periodReportHTML, uniqueSalesById } from "./lib/dailyReport.js";
+import { buildDailyReport, datesWithActivity, dailyReportHTML, buildPeriodReport, periodReportHTML, uniqueSalesById, isCountableSale } from "./lib/dailyReport.js";
 import { sha256HexSync } from "./lib/sha256.js";
 import { getLang, setLangStore, t, dir } from "./i18n/index.js";
 import { BUSINESS_TYPES, DEFAULT_BUSINESS_TYPE, getBusinessType, bizProfile, bizFeature, manualBillingEnabled, isSupermarket } from "./config/businessTypes.js";
@@ -7342,7 +7342,7 @@ function SalesProgressBar({sales}){
   const pbSettings=LS.get("restopos_progressbar_settings")||{};
   if(!pbSettings.enabled||!pbSettings.goal)return null;
   const goal=pbSettings.goal||1;
-  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY&&!s.isDraft);
+  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY&&isCountableSale(s));
   const cardSales=todaySales.filter(s=>s.payMethod==="Card").reduce((sum,s)=>sum+(s.cardAmount||s.total||0),0)
     +todaySales.filter(s=>s.payMethod==="Both").reduce((sum,s)=>sum+(s.cardAmount||0),0);
   const cashSales=todaySales.filter(s=>s.payMethod==="Cash").reduce((sum,s)=>sum+(s.total||0),0)
@@ -7371,7 +7371,10 @@ function SalesProgressBar({sales}){
 }
 
 function Dashboard({sales,items,license,lang="en"}){
-  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY);
+  // Revenue/VAT/order tiles count only completed, non-draft sales — voided and
+  // refunded sales are reversed by credit notes and must not inflate the figures
+  // (matches the VAT engine + daily reports, so every screen agrees).
+  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY&&isCountableSale(s));
   const todayRevenue=todaySales.reduce((s,o)=>s+o.total,0);
   const todayVat=todaySales.reduce((s,o)=>s+o.vat,0);
   const qStatus=zatcaUtils.getQueueStatus();
@@ -7490,8 +7493,8 @@ function DashboardEditor({sales=[],items=[]}){
     if(lk)debouncedSync(lk,"restopos_dashboard_config",cfg);
     setSaved(true);setTimeout(()=>setSaved(false),3000);
   }
-  // Live values for the mini preview
-  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY);
+  // Live values for the mini preview — completed, non-draft sales only.
+  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY&&isCountableSale(s));
   const todayRevenue=todaySales.reduce((s,o)=>s+(o.total||0),0);
   const todayVat=todaySales.reduce((s,o)=>s+(o.vat||0),0);
   const qStatus=zatcaUtils.getQueueStatus();
@@ -9839,7 +9842,7 @@ function Transactions({sales,setSales,license,lang="en",autoSyncStatus=null,arch
       {filtered.length===0?<Card><div style={{textAlign:"center",padding:"40px 0",color:C.textMid}}><div style={{fontSize:40,marginBottom:12}}>🧾</div><div style={{fontSize:15,fontWeight:700}}>No orders yet</div></div></Card>
       :<Card><DataTable headers={["Invoice","Date","Time","Type","Method","Total","Status","Actions"]} rows={filtered.slice(0,100).map(s=>[<span style={{fontFamily:"monospace",fontSize:12,color:C.primary,fontWeight:700}}>{s.displayNumber||s.id}</span>,s.date,s.time,s.type,s.payMethod,<strong>{fmtSAR(s.total)}</strong>,<Badge color={s.status==="completed"?C.success:s.status==="voided"?C.danger:C.warning} bg={s.status==="completed"?C.successLight:s.status==="voided"?C.dangerLight:C.warningLight}>{s.status}</Badge>,<div style={{display:"flex",gap:4,flexWrap:"wrap"}}><Btn size="sm" variant="outline" onClick={()=>setKotPrompt(s)}>🖨️ Print</Btn>{s.status==="completed"&&<><Btn size="sm" variant="ghost" onClick={()=>{if(requiresApproval("sale.refund",license)){setPendingApproval({action:"sale.refund",onApproved:()=>setRefundTarget(s)});}else{setRefundTarget(s);}}}>Refund</Btn><Btn size="sm" variant="danger" onClick={()=>{if(requiresApproval("sale.void",license)){setPendingApproval({action:"sale.void",onApproved:()=>doVoid(s)});}else{if(confirm("Void?"))doVoid(s);}}}>Void</Btn><Btn size="sm" variant="ghost" onClick={()=>{setDebitTarget(s);setDebitReason("");setDebitAmount("");}}>Debit Note</Btn></>}<Btn size="sm" variant="outline" onClick={()=>setViewInvoice(s)}>👁️ View</Btn></div>])} emptyMsg="No orders found"/></Card>}
     </div>}
-    {tab==="payments"&&<Card><div style={{fontSize:15,fontWeight:700,marginBottom:16}}>Payment Summary (Today)</div>{["Cash","Card","Both"].map(method=>{const ms=uniqueSalesById(sales).filter(s=>s.date===TODAY&&s.payMethod===method);return<div key={method} style={{display:"flex",justifyContent:"space-between",padding:"12px 0",borderBottom:`1px solid ${C.border}`}}><span style={{fontSize:14,fontWeight:600}}>{method}</span><div style={{textAlign:"right"}}><div style={{fontSize:16,fontWeight:700,color:C.primary}}>{fmtSAR(ms.reduce((s,o)=>s+o.total,0))}</div><div style={{fontSize:11,color:C.textLight}}>{ms.length} transactions</div></div></div>;})} </Card>}
+    {tab==="payments"&&<Card><div style={{fontSize:15,fontWeight:700,marginBottom:16}}>Payment Summary (Today)</div>{["Cash","Card","Both"].map(method=>{const ms=uniqueSalesById(sales).filter(s=>s.date===TODAY&&s.payMethod===method&&isCountableSale(s));return<div key={method} style={{display:"flex",justifyContent:"space-between",padding:"12px 0",borderBottom:`1px solid ${C.border}`}}><span style={{fontSize:14,fontWeight:600}}>{method}</span><div style={{textAlign:"right"}}><div style={{fontSize:16,fontWeight:700,color:C.primary}}>{fmtSAR(ms.reduce((s,o)=>s+o.total,0))}</div><div style={{fontSize:11,color:C.textLight}}>{ms.length} transactions</div></div></div>;})} </Card>}
     {tab==="kot"&&<Card><div style={{fontSize:15,fontWeight:700,marginBottom:16}}>KOT Log (Today)</div>{sales.filter(s=>s.date===TODAY).length===0?<div style={{textAlign:"center",padding:"30px 0",color:C.textMid}}><div style={{fontSize:32,marginBottom:8}}>🍽</div><div>No KOTs today</div></div>:<div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(210px,1fr))",gap:12}}>{sales.filter(s=>s.date===TODAY).slice().reverse().map(s=>(<div key={s.id} style={{border:"2px dashed #ccc",borderRadius:8,padding:14,fontFamily:"monospace",fontSize:12}}><div style={{fontWeight:700,marginBottom:6}}>{s.type}{s.table?` · T${s.table}`:""} · {s.time}</div>{(s.items||[]).slice(0,4).map((it,idx)=><div key={idx}>{it.qty}× {it.name}</div>)}<div style={{marginTop:6,fontSize:10,color:C.textLight}}>{s.id}</div></div>))}</div>}</Card>}
     {tab==="zatca"&&<Card>
       <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:16,flexWrap:"wrap"}}>
@@ -10023,7 +10026,9 @@ function Reports({sales,allSales,items,setSales,lang="en",license,archiveIndex={
   const closedDays=LS.get("restopos_closed_days")||[];
   const paperWidth=(LS.get("restopos_invoice_format")?.paperWidth||"80mm");
   const allSalesData=uniqueSalesById(allSales||sales||[]);
-  const filtered=allSalesData.filter(s=>s.date>=dateFrom&&s.date<=dateTo&&!s.isDraft);
+  // Report figures exclude voided/refunded sales (reversed by credit notes) so
+  // they match the VAT engine and daily reports — one revenue definition app-wide.
+  const filtered=allSalesData.filter(s=>s.date>=dateFrom&&s.date<=dateTo&&isCountableSale(s));
 
   // ── What this range is missing ──────────────────────────────────────
   //
@@ -10033,7 +10038,7 @@ function Reports({sales,allSales,items,setSales,lang="en",license,archiveIndex={
   // only the part this device happens to be carrying. Reporting a month as
   // "0 orders" when it is sitting in Firestore is worse than saying nothing.
   const cloudGapFor=(from,to)=>cloudGapOf(allSalesData,archiveIndex,from,to);
-  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY);
+  const todaySales=uniqueSalesById(sales||[]).filter(s=>s.date===TODAY&&isCountableSale(s));
   const todayLog=dayLog[TODAY];
 
   // ── Custom Report: precise date+time range ─────────────────────────
@@ -10198,7 +10203,8 @@ function Reports({sales,allSales,items,setSales,lang="en",license,archiveIndex={
     }
     const known=new Set((allSalesData||[]).map(x=>x&&x.id));
     const merged=[...(allSalesData||[]),...extra.filter(x=>x&&x.id&&!known.has(x.id))];
-    const filtered=merged.filter(s=>s.date>=dateFrom&&s.date<=dateTo&&!s.isDraft);
+    // Exclude voided/refunded so the export totals match every on-screen figure.
+    const filtered=merged.filter(s=>s.date>=dateFrom&&s.date<=dateTo&&isCountableSale(s));
     const bom="\uFEFF";
     const esc=v=>`"${String(v||"").replace(/"/g,'""')}"`;
     let rows=[];
@@ -10362,7 +10368,7 @@ ${_brandingHTML({...REPORT_DEFAULTS,...(LS.get("restopos_report_format")||{})})}
     // ALL non-draft sales whose timestamp is after the last close and up to now.
     // Pull from allSalesData (active + archived) so nothing in a skipped day is missed.
     const periodSales=(allSalesData||[]).filter(s=>{
-      if(s.isDraft)return false;
+      if(!isCountableSale(s))return false; // completed, non-draft only (no voided/refunded)
       const ts=saleTs(s);
       return ts>periodStartTs && ts<=closeTs;
     }).sort((a,b)=>saleTs(a)-saleTs(b));
@@ -10521,7 +10527,7 @@ ${_brandingHTML({...REPORT_DEFAULTS,...(LS.get("restopos_report_format")||{})})}
         const saleTs=s=>{if(s.createdAt){const t=new Date(s.createdAt).getTime();if(!isNaN(t))return t;}const dt=new Date(`${s.date||""}T12:00:00`);return isNaN(dt.getTime())?0:dt.getTime();};
         const periodStartTs=prevClose?new Date(prevClose.closeTime||prevClose.closedAt||`${prevClose.date}T23:59:59`).getTime():0;
         const closeTs=Date.now();
-        const periodSales=(allSalesData||[]).filter(s=>!s.isDraft&&saleTs(s)>periodStartTs&&saleTs(s)<=closeTs);
+        const periodSales=(allSalesData||[]).filter(s=>isCountableSale(s)&&saleTs(s)>periodStartTs&&saleTs(s)<=closeTs);
         const dateSet=Array.from(new Set(periodSales.map(s=>s.date).filter(Boolean))).sort();
         const isMultiDay=dateSet.length>1;
         const pRevenue=periodSales.reduce((s,o)=>s+(o.total||0),0);
@@ -10871,7 +10877,14 @@ ${_brandingHTML({...REPORT_DEFAULTS,...(LS.get("restopos_report_format")||{})})}
               <input value={txSearch} onChange={e=>setTxSearch(e.target.value)}
                 placeholder="🔍 Search invoice #, customer name, payment method, item..."
                 style={{width:"100%",padding:"9px 12px",border:`1px solid ${C.border}`,borderRadius:8,fontSize:13,fontFamily:"inherit"}}/>
-              <div style={{fontSize:11,color:C.textMid,marginTop:6}}>{txFiltered.length} invoices found · {fmtSAR(txFiltered.reduce((s,o)=>s+o.total,0))}</div>
+              {(()=>{
+                // The LIST below still shows voided/refunded rows (with their status
+                // badge) so they can be viewed/reprinted — but the money total counts
+                // only completed sales, so it agrees with the dashboard, reports and VAT.
+                const txCountable=txFiltered.filter(isCountableSale);
+                const excluded=txFiltered.length-txCountable.length;
+                return <div style={{fontSize:11,color:C.textMid,marginTop:6}}>{txFiltered.length} invoices found · {fmtSAR(txCountable.reduce((s,o)=>s+(o.total||0),0))}{excluded>0?` · ${excluded} voided/refunded excluded from total`:""}</div>;
+              })()}
               <CloudGapBar sales={allSalesData} archiveIndex={archiveIndex} from={txFrom} to={txTo}
                 fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} cloudError={cloudError}
                 whatFollows="this search" showComplete={false} style={{marginTop:9,marginBottom:0}}/>
@@ -11202,7 +11215,7 @@ function Tools({sales,items,setItems}){
       <button onClick={handleRefresh} title="Refresh / Reload App" style={{marginLeft:"auto",padding:"8px 16px",borderRadius:8,border:`1.5px solid ${C.info}`,background:C.infoLight,color:C.info,fontFamily:"inherit",fontSize:13,fontWeight:700,cursor:"pointer",display:"flex",alignItems:"center",gap:6}}>🔄 Refresh</button>
       {refreshMsg&&<span style={{fontSize:12,color:C.success,fontWeight:600}}>{refreshMsg}</span>}
     </div>
-    {tab==="export"&&<div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:16}}>{[{icon:"📅",title:"Today's Sales",action:()=>exportCSV(sales.filter(s=>s.date===TODAY).map(s=>({id:s.id,date:s.date,time:s.time,type:s.type,total:s.total,vat:s.vat})),"sales-today.csv")},{icon:"📦",title:"Menu & Stock",action:()=>exportCSV(items.map(it=>({name:it.name,category:it.category,price:it.price,cost:it.cost,stock:it.stock})),"menu-stock.csv")},{icon:"📊",title:"Tax Summary",action:()=>exportCSV([{subtotal:sales.reduce((s,o)=>s+o.subtotal,0).toFixed(2),vat:sales.reduce((s,o)=>s+o.vat,0).toFixed(2),total:sales.reduce((s,o)=>s+o.total,0).toFixed(2)}],"tax-summary.csv")}].map(({icon,title,action})=><Card key={title} style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}><div style={{display:"flex",gap:12,alignItems:"center"}}><span style={{fontSize:26}}>{icon}</span><div style={{fontSize:14,fontWeight:700}}>{title}</div></div><Btn size="sm" variant="outline" onClick={action}>Export</Btn></Card>)}</div>}
+    {tab==="export"&&<div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:16}}>{[{icon:"📅",title:"Today's Sales",action:()=>exportCSV(uniqueSalesById(sales).filter(s=>s.date===TODAY&&isCountableSale(s)).map(s=>({id:s.id,date:s.date,time:s.time,type:s.type,total:s.total,vat:s.vat})),"sales-today.csv")},{icon:"📦",title:"Menu & Stock",action:()=>exportCSV(items.map(it=>({name:it.name,category:it.category,price:it.price,cost:it.cost,stock:it.stock})),"menu-stock.csv")},{icon:"📊",title:"Tax Summary",action:()=>{const tx=uniqueSalesById(sales).filter(isCountableSale);exportCSV([{subtotal:tx.reduce((s,o)=>s+(o.subtotal||0),0).toFixed(2),vat:tx.reduce((s,o)=>s+(o.vat||0),0).toFixed(2),total:tx.reduce((s,o)=>s+(o.total||0),0).toFixed(2)}],"tax-summary.csv");}}].map(({icon,title,action})=><Card key={title} style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}><div style={{display:"flex",gap:12,alignItems:"center"}}><span style={{fontSize:26}}>{icon}</span><div style={{fontSize:14,fontWeight:700}}>{title}</div></div><Btn size="sm" variant="outline" onClick={action}>Export</Btn></Card>)}</div>}
     {tab==="prices"&&<Card style={{maxWidth:480}}><div style={{fontSize:15,fontWeight:700,marginBottom:16}}>Bulk Price Update</div><div style={{display:"flex",flexDirection:"column",gap:14}}><Sel label="Category" value={bulkCat} onChange={setBulkCat} options={cats}/><Inp label="Change %" value={bulkPct} onChange={setBulkPct} type="number" placeholder="+10 or -5"/><Btn variant="accent" disabled={!bulkPct} onClick={()=>{const pct=parseFloat(bulkPct);setItems(prev=>prev.map(it=>(bulkCat==="All"||it.category===bulkCat)?{...it,price:parseFloat((it.price*(1+pct/100)).toFixed(2))}:it));alert("Prices updated!");setBulkPct("");}}>Apply</Btn></div></Card>}
     {tab==="backup"&&<Card style={{maxWidth:480}}><div style={{fontSize:15,fontWeight:700,marginBottom:14}}>Backup Data</div><Btn onClick={()=>{const backup={timestamp:new Date().toISOString(),items,sales:sales.slice(-200)};const blob=new Blob([JSON.stringify(backup,null,2)],{type:"application/json"});const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download=`restopos-backup-${TODAY}.json`;a.click();}}>💾 Download Backup</Btn></Card>}
     {tab==="system"&&<Card style={{maxWidth:560}}>
@@ -13902,7 +13915,9 @@ function FinancialReports({sales,items,license,lang="en",archiveIndex={},fetchCl
       return true;
     });
   }
-  const fSales=filterByPeriod(sales);
+  // Dedup cross-device copies and exclude voided/refunded/draft sales so P&L
+  // revenue, VAT and COGS match the dashboard, reports and VAT engine.
+  const fSales=filterByPeriod(uniqueSalesById(sales)).filter(isCountableSale);
   const fExp=filterByPeriod(expenses);
   const revenue=fSales.reduce((s,o)=>s+(o.total||0),0);
   const vatCollected=fSales.reduce((s,o)=>s+(o.vat||0),0);
@@ -14866,7 +14881,7 @@ function ShiftManager({sales,currentUser,lang="en"}){
   }
   function endShift(){
     if(!activeShift)return;
-    const shiftSales=sales.filter(s=>new Date(s.date+"T"+(s.time||"00:00")).getTime()>=new Date(activeShift.startTime).getTime());
+    const shiftSales=sales.filter(s=>isCountableSale(s)&&new Date(s.date+"T"+(s.time||"00:00")).getTime()>=new Date(activeShift.startTime).getTime());
     const revenue=shiftSales.reduce((s,o)=>s+o.total,0);
     const expenses=LS.get("restopos_expenses")||[];
     const shiftExpenses=expenses.filter(e=>new Date(e.date).getTime()>=new Date(activeShift.startTime).setHours(0,0,0,0));
@@ -14933,7 +14948,7 @@ function ShiftManager({sales,currentUser,lang="en"}){
     const w=window.open("","_blank","width=800,height=900");if(w){w.document.write(html);w.document.close();}
   }
   const shiftDuration=activeShift?Math.floor((Date.now()-new Date(activeShift.startTime).getTime())/60000):0;
-  const shiftSales=activeShift?sales.filter(s=>new Date(s.date+"T"+(s.time||"00:00")).getTime()>=new Date(activeShift.startTime).getTime()):[];
+  const shiftSales=activeShift?sales.filter(s=>isCountableSale(s)&&new Date(s.date+"T"+(s.time||"00:00")).getTime()>=new Date(activeShift.startTime).getTime()):[];
   const shiftVat=shiftSales.reduce((s,o)=>s+(o.vat||0),0);
   const payMethods=["Cash","Card","Both"];
   return(
@@ -15923,7 +15938,7 @@ function AccountingExport({sales,items}){
   const [dateTo,setDateTo]=useState(TODAY);
   const [format,setFormat]=useState("quickbooks");
   const [exported,setExported]=useState(false);
-  function filteredSales(){return sales.filter(s=>s.date>=dateFrom&&s.date<=dateTo);}
+  function filteredSales(){return uniqueSalesById(sales).filter(s=>s.date>=dateFrom&&s.date<=dateTo&&isCountableSale(s));}
   function exportQuickBooks(){
     const rows=filteredSales();
     if(rows.length===0){alert("No sales in selected date range.");return;}
@@ -16007,7 +16022,7 @@ function ScheduledReports({sales,items}){
   }
   function removeSchedule(id){setSchedules(prev=>{const u=prev.filter(s=>s.id!==id);localStorage.setItem("restopos_report_schedules",JSON.stringify(u));return u;});}
   function previewAndDownload(type){
-    const today=TODAY;const todaySales=sales.filter(s=>s.date===today);
+    const today=TODAY;const todaySales=uniqueSalesById(sales).filter(s=>s.date===today&&isCountableSale(s));
     const revenue=todaySales.reduce((s,o)=>s+(o.total||0),0);
     const vat=todaySales.reduce((s,o)=>s+(o.vat||0),0);
     const csv=["Date,Orders,Revenue,VAT,Net",`${today},${todaySales.length},${revenue.toFixed(2)},${vat.toFixed(2)},${(revenue-vat).toFixed(2)}`].join("\n");
