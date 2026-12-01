@@ -140,13 +140,18 @@ export function InventoryManagement({items,setItems,lang="en",initialTab="overvi
   // date) hold the save behind an explicit "save anyway" so the same supplier
   // invoice can't be entered twice by accident (which would double-count input VAT).
   function submitPurchase(){
-    const duplicate=detectDuplicatePurchase(draft,purchases);
+    // When a grand total is entered it drives the VAT (inclusive/exclusive per
+    // the "Amount includes VAT" tick), so line items are dropped — the stored
+    // document is a clean amount-only record, and reports recompute it exactly
+    // as it is shown here.
+    const saveDraft=parseFloat(draft.totalAmount)>0?{...draft,lines:[]}:draft;
+    const duplicate=detectDuplicatePurchase(saveDraft,purchases);
     if(duplicate?.duplicate&&duplicate.level==="exact"){
       alert(_t("Exact duplicate blocked: this supplier and document number are already recorded. Verify the existing entry before saving."));
       return;
     }
     if(duplicate?.duplicate&&duplicate.level==="near"&&!confirm(_t("Possible duplicate: same supplier, total and date. Save only if this is a genuinely different document.")))return;
-    const v=validatePurchaseInvoice(draft);
+    const v=validatePurchaseInvoice(saveDraft);
     if(!v.valid){
       const msg={"supplier-required":_t("Choose a supplier."),"no-amount":_t("Enter a total amount, or add at least one line with a quantity."),"negative-qty":_t("Quantity can't be negative."),"negative-cost":_t("Cost can't be negative."),"negative-amount":_t("Amount can't be negative.")};
       alert(v.errors.map(e=>msg[e]||e).join("\n"));
@@ -155,7 +160,7 @@ export function InventoryManagement({items,setItems,lang="en",initialTab="overvi
     // Persist locally first; a storage/quota failure must keep the entry open
     // and must not start a cloud write or claim it was saved.
     try{
-      savePurchaseInvoice(draft);
+      savePurchaseInvoice(saveDraft);
       setPurchases(loadPurchaseInvoices());
       setShowPurchaseModal(false); setDupWarn(null);
     }catch(e){
@@ -648,7 +653,7 @@ export function InventoryManagement({items,setItems,lang="en",initialTab="overvi
       })()}
 
       {/* PURCHASE INVOICE MODAL */}
-      {showPurchaseModal&&(()=>{ const c=computePurchaseInvoice(draft); const inSty={padding:"9px 11px",border:`1px solid ${C.border}`,borderRadius:8,fontFamily:"inherit",fontSize:13.5,background:"#fff"}; const hasSup=!!(draft.supplierId||String(draft.supplierName||"").trim()); const dup=hasSup?detectDuplicatePurchase(draft,purchases):null; const amtOnly=parseFloat(draft.totalAmount)>0&&!c.lines.some(l=>l.qty>0); return(
+      {showPurchaseModal&&(()=>{ const c=parseFloat(draft.totalAmount)>0?computePurchaseInvoice({...draft,lines:[]}):computePurchaseInvoice(draft); const inSty={padding:"9px 11px",border:`1px solid ${C.border}`,borderRadius:8,fontFamily:"inherit",fontSize:13.5,background:"#fff"}; const hasSup=!!(draft.supplierId||String(draft.supplierName||"").trim()); const dup=hasSup?detectDuplicatePurchase(draft,purchases):null; const amtOnly=parseFloat(draft.totalAmount)>0&&!c.lines.some(l=>l.qty>0); return(
         <Modal title={"🧾 "+(isCN?_t("New Credit Note"):_t("New Purchase Invoice"))} onClose={()=>{setShowPurchaseModal(false);setDupWarn(null);}} width={760}>
           <div style={{display:"flex",gap:6,marginBottom:12}}>
             <button onClick={()=>{setDraft(d=>({...d,docType:"invoice"}));setDupWarn(null);}} style={{flex:1,padding:"8px 10px",borderRadius:8,border:`1.5px solid ${!isCN?C.success:C.border}`,background:!isCN?C.successLight:"#fff",color:!isCN?C.success:C.textMid,fontWeight:700,fontFamily:"inherit",fontSize:12.5,cursor:"pointer"}}>🧾 {_t("Purchase Invoice")}</button>
@@ -702,12 +707,16 @@ export function InventoryManagement({items,setItems,lang="en",initialTab="overvi
 
           {/* QUICK AMOUNT — supplier GRAND TOTAL is VAT-inclusive; show the extracted net and VAT in dedicated read-only fields. */}
           <div style={{display:"grid",gridTemplateColumns:"1.4fr 0.9fr",gap:10,marginBottom:6,alignItems:"center"}}>
-            <input type="number" value={draft.totalAmount} min={0} step="0.01" onChange={e=>{const v=e.target.value;setDraft(d=>({...d,totalAmount:v,amountInclVat:true}));}} placeholder={_t(isCN?"Credit note grand total (VAT included)":"Supplier grand total (VAT included)")} style={{...inSty,fontWeight:700}}/>
-            <select value={draft.amountRate===0?"0":"0.15"} onChange={e=>setDraft(d=>({...d,amountRate:e.target.value==="0"?0:0.15,amountInclVat:true}))} style={inSty}>
+            <input type="number" value={draft.totalAmount} min={0} step="0.01" onChange={e=>{const v=e.target.value;setDraft(d=>({...d,totalAmount:v}));}} placeholder={_t(isCN?"Credit note total amount":"Supplier total amount")} style={{...inSty,fontWeight:700}}/>
+            <select value={draft.amountRate===0?"0":"0.15"} onChange={e=>setDraft(d=>({...d,amountRate:e.target.value==="0"?0:0.15}))} style={inSty}>
               <option value="0.15">{_t("15% standard VAT")}</option>
               <option value="0">{_t("0% VAT")}</option>
             </select>
           </div>
+          <label style={{display:"flex",alignItems:"center",gap:8,fontSize:12.5,color:C.text,fontWeight:700,marginBottom:8,cursor:"pointer",opacity:draft.amountRate===0?0.5:1}}>
+            <input type="checkbox" disabled={draft.amountRate===0} checked={draft.amountInclVat!==false} onChange={e=>setDraft(d=>({...d,amountInclVat:e.target.checked}))} style={{width:16,height:16,cursor:draft.amountRate===0?"default":"pointer"}}/>
+            {_t("Amount includes VAT")} <span style={{fontWeight:500,color:C.textMid,fontSize:11}}>({draft.amountInclVat!==false?_t("VAT is taken out of the amount above"):_t("VAT is added on top of the amount above")})</span>
+          </label>
           {c.total>0&&<div style={{display:"grid",gridTemplateColumns:"repeat(3,minmax(0,1fr))",gap:8,marginBottom:10}}>
             {[[ _t("Pre-VAT amount"),c.subtotal,false ],[ _t("VAT amount"),c.vatAmount,true ],[ _t("Grand total"),c.total,false ]].map(([label,value,isVat])=>
               <label key={label} style={{fontSize:10.5,color:isVat?C.zatca:C.textMid,fontWeight:isVat?900:700}}>
@@ -716,7 +725,7 @@ export function InventoryManagement({items,setItems,lang="en",initialTab="overvi
               </label>
             )}
           </div>}
-          {amtOnly&&<div style={{fontSize:11.5,color:C.textMid,marginBottom:10,padding:"6px 10px",background:C.bg,borderRadius:8}}>{_t("VAT is calculated automatically from the total you enter")} ({draft.amountRate===0?_t("0% VAT"):_t("15% standard VAT")}){" — "}{_t("just type the supplier's grand total above.")} {_t("Credit notes use the same positive entry; reports apply the negative sign automatically.")} {_t("Leave the lines below empty, or fill them to itemise instead.")}</div>}
+          {amtOnly&&<div style={{fontSize:11.5,color:C.textMid,marginBottom:10,padding:"6px 10px",background:C.bg,borderRadius:8}}>{_t("VAT is calculated automatically from the amount you entered")} ({draft.amountRate===0?_t("0% VAT"):draft.amountInclVat!==false?_t("15% VAT taken out of the amount"):_t("15% VAT added on top")}). {_t("The line items below are ignored while a total amount is entered — clear the total to itemise instead.")} {_t("Credit notes use the same positive entry; reports apply the negative sign automatically.")}</div>}
 
           <div style={{fontSize:12.5,fontWeight:800,margin:"6px 0 8px"}}>{_t("Lines")} <span style={{fontWeight:500,color:C.textLight,fontSize:11}}>· {_t("optional — unit cost is ex-VAT; VAT is added on top")}</span></div>
           <div style={{display:"flex",flexDirection:"column",gap:7,marginBottom:10}}>
