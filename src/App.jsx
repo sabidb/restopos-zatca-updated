@@ -18938,7 +18938,7 @@ export default function App(){
         {screen==="purchases"&&(canUse(license,"inventory")
           ?<InventoryManagement items={items} setItems={setItems} lang={lang} initialTab="purchases"/>
           :<UpgradeWall feature="Purchases" requiredPlanName={SUBSCRIPTION_PLANS[reqPlanFor("inventory")]?.name||"Professional"} planColor={SUBSCRIPTION_PLANS[reqPlanFor("inventory")]?.color} note="Purchase invoices, suppliers and goods receipt come with the Professional plan. Upgrade anytime from Help → Support — it switches on instantly." onUpgrade={()=>setScreen("help")}/>)}
-        {screen==="vat"&&<ZATCAVatEngine lang={lang}/>}
+        {screen==="vat"&&<ZATCAVatEngine lang={lang} allSales={allSales} fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} license={license}/>}
         {/* Backup moved into Settings → Backup tab; Users moved into Advanced → Users tab */}
         {screen==="shifts"&&<ShiftManager sales={allSales} currentUser={currentUser} lang={lang}/>}
         {screen==="help"&&<Help license={license||undefined} lang={lang} onLogout={()=>{setCurrentUser(null);setStep("login");}}/>}
@@ -19121,7 +19121,7 @@ const vatMenuBtn = (theme) => ({display:"block",width:"100%",textAlign:"left",pa
 // ══════════════════════════════════════════════════════════════
 //  MAIN COMPONENT
 // ══════════════════════════════════════════════════════════════
-function ZATCAVatEngine({lang="en"}) {
+function ZATCAVatEngine({lang="en", allSales=null, fetchCloudRange=null, cloudLoading=false, license=null}) {
   const _t=s=>t(s,lang);
   const period = vatGetCurrentPeriod();
   // The VAT return is filed per QUARTER, so the engine aggregates the whole
@@ -19214,6 +19214,15 @@ function ZATCAVatEngine({lang="en"}) {
 
   useEffect(() => { loadData(); }, [loadData]);
 
+  // Pull THIS quarter's sales down from the cloud archive once on open, so
+  // months that were archived off this device (not in the active sales bucket)
+  // still count toward the quarterly VAT figures. Results flow into the app's
+  // merged `allSales`, which this engine reads below.
+  useEffect(() => {
+    if (typeof fetchCloudRange !== "function") return;
+    fetchCloudRange(vatQuarterMonths[0] + "-01", vatTodayStr()).catch(() => {});
+  }, [fetchCloudRange, vatQuarterMonths]);
+
   // ── Toast ─────────────────────────────────────────────────
   const showToast = (msg, type = "success") => {
     setToast({ msg, type });
@@ -19294,8 +19303,12 @@ function ZATCAVatEngine({lang="en"}) {
     // ZATCA output VAT = VAT on taxable SUPPLIES: only COMPLETED sales count — a
     // voided sale never happened, and a refunded sale's VAT is reversed by its
     // credit note, so both are excluded (figure is net of same-period refunds).
-    let sales = [];
-    try { sales = (typeof LS!=="undefined" && LS.get && LS.get("restopos_sales")) || []; } catch(_) {}
+    // Prefer the app-wide merged sales set (active bucket + local monthly
+    // archive buckets + cloud-loaded rows) so earlier months of the quarter are
+    // counted even when they are no longer in the active restopos_sales bucket.
+    // Fall back to the active bucket if the merged set was not provided.
+    let sales = (Array.isArray(allSales) && allSales.length) ? allSales : [];
+    if (!sales.length) { try { sales = (typeof LS!=="undefined" && LS.get && LS.get("restopos_sales")) || []; } catch(_) {} }
     sales = uniqueSalesById(sales); // dedup by stable ID so two-device duplicate sales don't double-count output VAT (matches Transactions + daily reports)
     const byDate = {};
     for (const s of sales) {
@@ -19326,7 +19339,7 @@ function ZATCAVatEngine({lang="en"}) {
     });
 
     return [...fromClosed, ...fromLive];
-  }, [inQuarter, transactions, salesRevision]); // refresh after sales mutations too
+  }, [inQuarter, transactions, salesRevision, allSales]); // refresh after sales mutations too
 
   // Captured purchase documents → recoverable input-VAT entries (opt-in).
   // Empty unless the merchant turned the toggle on, so the default return is
