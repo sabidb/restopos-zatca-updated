@@ -18938,7 +18938,7 @@ export default function App(){
         {screen==="purchases"&&(canUse(license,"inventory")
           ?<InventoryManagement items={items} setItems={setItems} lang={lang} initialTab="purchases"/>
           :<UpgradeWall feature="Purchases" requiredPlanName={SUBSCRIPTION_PLANS[reqPlanFor("inventory")]?.name||"Professional"} planColor={SUBSCRIPTION_PLANS[reqPlanFor("inventory")]?.color} note="Purchase invoices, suppliers and goods receipt come with the Professional plan. Upgrade anytime from Help → Support — it switches on instantly." onUpgrade={()=>setScreen("help")}/>)}
-        {screen==="vat"&&<ZATCAVatEngine lang={lang}/>}
+        {screen==="vat"&&<ZATCAVatEngine lang={lang} allSales={allSales} fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} license={license}/>}
         {/* Backup moved into Settings → Backup tab; Users moved into Advanced → Users tab */}
         {screen==="shifts"&&<ShiftManager sales={allSales} currentUser={currentUser} lang={lang}/>}
         {screen==="help"&&<Help license={license||undefined} lang={lang} onLogout={()=>{setCurrentUser(null);setStep("login");}}/>}
@@ -19121,9 +19121,24 @@ const vatMenuBtn = (theme) => ({display:"block",width:"100%",textAlign:"left",pa
 // ══════════════════════════════════════════════════════════════
 //  MAIN COMPONENT
 // ══════════════════════════════════════════════════════════════
-function ZATCAVatEngine({lang="en"}) {
+function ZATCAVatEngine({lang="en", allSales=null, fetchCloudRange=null, cloudLoading=false, license=null}) {
   const _t=s=>t(s,lang);
   const period = vatGetCurrentPeriod();
+  // The VAT return is filed per QUARTER, so the engine aggregates the whole
+  // filing quarter (all three months), not just the current month. Keying the
+  // figures to `period` (YYYY-MM) alone made them reset on the 1st of every
+  // month even though the return — and the header labels above — are quarterly.
+  // vatQuarterMonths are the three YYYY-MM keys of the current quarter (always
+  // the same calendar year); inQuarter tests a YYYY-MM-DD sale/purchase date.
+  const vatQuarterMonths = useMemo(() => {
+    const n = new Date();
+    const qs = Math.floor(n.getMonth() / 3) * 3;
+    return [0, 1, 2].map(i => `${n.getFullYear()}-${String(qs + i + 1).padStart(2, "0")}`);
+  }, []);
+  const inQuarter = useCallback(
+    (ds) => typeof ds === "string" && vatQuarterMonths.includes(ds.slice(0, 7)),
+    [vatQuarterMonths]
+  );
 
   // ── State ─────────────────────────────────────────────────
   const [transactions, setTransactions] = useState([]);
@@ -19199,6 +19214,15 @@ function ZATCAVatEngine({lang="en"}) {
 
   useEffect(() => { loadData(); }, [loadData]);
 
+  // Pull THIS quarter's sales down from the cloud archive once on open, so
+  // months that were archived off this device (not in the active sales bucket)
+  // still count toward the quarterly VAT figures. Results flow into the app's
+  // merged `allSales`, which this engine reads below.
+  useEffect(() => {
+    if (typeof fetchCloudRange !== "function") return;
+    fetchCloudRange(vatQuarterMonths[0] + "-01", vatTodayStr()).catch(() => {});
+  }, [fetchCloudRange, vatQuarterMonths]);
+
   // ── Toast ─────────────────────────────────────────────────
   const showToast = (msg, type = "success") => {
     setToast({ msg, type });
@@ -19253,7 +19277,7 @@ function ZATCAVatEngine({lang="en"}) {
     try { closed = (typeof LS!=="undefined" && LS.get && LS.get("restopos_closed_days")) || []; } catch(_) {}
     const closedDates = new Set();
     const fromClosed = closed
-      .filter(d => d && typeof d.date === "string" && d.date.slice(0,7) === period) // YYYY-MM match
+      .filter(d => d && typeof d.date === "string" && inQuarter(d.date)) // whole filing quarter
       .map(d => {
         closedDates.add(d.date);
         const gross = Number(d.revenue) || 0;     // total incl. VAT
@@ -19279,13 +19303,17 @@ function ZATCAVatEngine({lang="en"}) {
     // ZATCA output VAT = VAT on taxable SUPPLIES: only COMPLETED sales count — a
     // voided sale never happened, and a refunded sale's VAT is reversed by its
     // credit note, so both are excluded (figure is net of same-period refunds).
-    let sales = [];
-    try { sales = (typeof LS!=="undefined" && LS.get && LS.get("restopos_sales")) || []; } catch(_) {}
+    // Prefer the app-wide merged sales set (active bucket + local monthly
+    // archive buckets + cloud-loaded rows) so earlier months of the quarter are
+    // counted even when they are no longer in the active restopos_sales bucket.
+    // Fall back to the active bucket if the merged set was not provided.
+    let sales = (Array.isArray(allSales) && allSales.length) ? allSales : [];
+    if (!sales.length) { try { sales = (typeof LS!=="undefined" && LS.get && LS.get("restopos_sales")) || []; } catch(_) {} }
     sales = uniqueSalesById(sales); // dedup by stable ID so two-device duplicate sales don't double-count output VAT (matches Transactions + daily reports)
     const byDate = {};
     for (const s of sales) {
       if (!s || typeof s.date !== "string") continue;
-      if (s.date.slice(0,7) !== period) continue;         // same month
+      if (!inQuarter(s.date)) continue;                   // whole filing quarter
       if (closedDates.has(s.date)) continue;              // Close-Day snapshot wins (no double count)
       if (s.status && s.status !== "completed") continue; // skip voided / refunded
       const g = Number(s.total) || 0, v = Number(s.vat) || 0;
@@ -19311,22 +19339,38 @@ function ZATCAVatEngine({lang="en"}) {
     });
 
     return [...fromClosed, ...fromLive];
-  }, [period, transactions, salesRevision]); // refresh after sales mutations too
+  }, [inQuarter, transactions, salesRevision, allSales]); // refresh after sales mutations too
 
   // Captured purchase documents → recoverable input-VAT entries (opt-in).
   // Empty unless the merchant turned the toggle on, so the default return is
   // identical to before this feature existed.
   const autoPurchaseTx = useMemo(
     () => (canAutoPurchaseVat && autoPurchaseVat)
-      ? purchaseDocsToVatTx(loadPurchaseInvoices(), period)
+      ? purchaseDocsToVatTx(loadPurchaseInvoices()).filter(tx => inQuarter(tx.date))
       : [],
-    [canAutoPurchaseVat, autoPurchaseVat, period, transactions, purchaseRevision]
+    [canAutoPurchaseVat, autoPurchaseVat, inQuarter, transactions, purchaseRevision]
   );
 
-  // Combined list = auto sales + auto purchases (opt-in) + manual entries.
+  // Manual "+ Add Entry" items from the OTHER months of this quarter (the
+  // current month lives in `transactions`). Stored per-month under their own
+  // zatca_vat_YYYY-MM keys, so load them read-only and fold them into the
+  // quarter totals rather than dropping them when the month rolls over.
+  const quarterManualTx = useMemo(() => {
+    const out = [];
+    for (const m of vatQuarterMonths) {
+      if (m === period) continue; // current month already in `transactions`
+      try {
+        const arr = LS.get(`zatca_vat_${m}`);
+        if (Array.isArray(arr)) out.push(...arr.map(tx => ({ ...tx, _pastMonth: true })));
+      } catch (_) {}
+    }
+    return out;
+  }, [vatQuarterMonths, period, salesRevision]);
+
+  // Combined list = auto sales + auto purchases (opt-in) + manual entries (whole quarter).
   const allTx = useMemo(
-    () => [...autoSalesTx, ...autoPurchaseTx, ...transactions].sort((a,b) => a.date.localeCompare(b.date)),
-    [autoSalesTx, autoPurchaseTx, transactions]
+    () => [...autoSalesTx, ...autoPurchaseTx, ...quarterManualTx, ...transactions].sort((a,b) => a.date.localeCompare(b.date)),
+    [autoSalesTx, autoPurchaseTx, quarterManualTx, transactions]
   );
 
   // ── Computed ──────────────────────────────────────────────
