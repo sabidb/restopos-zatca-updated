@@ -4205,10 +4205,19 @@ function PaymentModal({total,subtotal,vat,promos,onConfirm,onClose,license,vno=1
   // Supermarket till only: pressing Enter confirms the sale with print + save,
   // so the cashier can scan → F1 → Enter without reaching for the mouse. The
   // cash keypad defaults to the exact amount, so a cash sale is ready at once.
+  // handleConfirm closes over the customer name/phone typed in THIS payment
+  // window. Those fields do not change `canConfirm`, so the keydown effect does
+  // not re-subscribe when they are typed — a plain handleConfirm reference would
+  // stay frozen on the empty value captured when canConfirm first turned true,
+  // which is why Enter used to print a sale with no customer while the mouse
+  // button (a fresh closure each render) saved it. Route Enter through a ref
+  // that always points at the latest handleConfirm so both paths behave alike.
+  const handleConfirmRef=useRef(handleConfirm);
+  handleConfirmRef.current=handleConfirm;
   useEffect(()=>{
     if(!_superPM)return;
     const onKey=(e)=>{
-      if(e.key==="Enter"&&canConfirm){e.preventDefault();handleConfirm(true);}
+      if(e.key==="Enter"&&canConfirm){e.preventDefault();handleConfirmRef.current(true);}
     };
     window.addEventListener("keydown",onKey);
     return ()=>window.removeEventListener("keydown",onKey);
@@ -14047,7 +14056,7 @@ function FinancialReports({sales,items,license,lang="en",archiveIndex={},fetchCl
   const _t=s=>t(s,lang);
   const [tab,setTab]=useState("balancesheet");
   const [pushingFatoora,setPushingFatoora]=useState(false);
-  const [period,setPeriod]=useState("month");
+  const [period,setPeriod]=useState("quarter");
   const now=new Date();
   const expenses=LS.get("restopos_expenses")||[];
   const customers=LS.get("restopos_customers")||[];
@@ -14057,6 +14066,7 @@ function FinancialReports({sales,items,license,lang="en",archiveIndex={},fetchCl
       if(period==="today")return x[dateKey]===TODAY;
       if(period==="week"){const w=new Date();w.setDate(w.getDate()-7);return d>=w;}
       if(period==="month")return d.getMonth()===now.getMonth()&&d.getFullYear()===now.getFullYear();
+      if(period==="quarter")return d.getFullYear()===now.getFullYear()&&Math.floor(d.getMonth()/3)===Math.floor(now.getMonth()/3);
       return true;
     });
   }
@@ -14102,12 +14112,13 @@ function FinancialReports({sales,items,license,lang="en",archiveIndex={},fetchCl
     if(period==="today")return{from:TODAY,to:TODAY};
     if(period==="week"){const w=new Date();w.setDate(w.getDate()-7);return{from:w.toISOString().slice(0,10),to:TODAY};}
     if(period==="month"){const m=new Date();return{from:`${m.getFullYear()}-${String(m.getMonth()+1).padStart(2,"0")}-01`,to:TODAY};}
+    if(period==="quarter"){const m=new Date();const qm=Math.floor(m.getMonth()/3)*3;return{from:`${m.getFullYear()}-${String(qm+1).padStart(2,"0")}-01`,to:TODAY};}
     return{from:span?span.first:"1970-01-01",to:TODAY};
   },[period,archiveIndex]);
 
   const PeriodBtns=()=>(
     <div style={{display:"flex",gap:6}}>
-      {[["today","Today"],["week","Week"],["month","Month"],["all","All"]].map(([id,lbl])=>(
+      {[["today","Today"],["week","Week"],["month","Month"],["quarter","Quarter"],["all","All"]].map(([id,lbl])=>(
         <button key={id} onClick={()=>setPeriod(id)} style={{padding:"6px 14px",borderRadius:8,border:`1.5px solid ${period===id?C.primary:C.border}`,background:period===id?C.primary:"#fff",color:period===id?"#fff":C.textMid,fontFamily:"inherit",fontSize:12,fontWeight:600,cursor:"pointer"}}>{lbl}</button>
       ))}
     </div>
@@ -14310,7 +14321,7 @@ function FinancialReports({sales,items,license,lang="en",archiveIndex={},fetchCl
               <StatCard icon="📆" label="Quarter Sales (before VAT)" value={fmtSAR(quarterSalesBeforeVat)} color={C.success} bg={C.successLight}/>
               <StatCard icon="🏷️" label="Revenue (excl. VAT)" value={fmtSAR(vatRevenueExcl)} color={C.info} bg={C.infoLight}/>
               <StatCard icon="🧾" label="VAT Collected" value={fmtSAR(vatCollectedTotal)} color={C.zatca} bg={C.zatcaLight}/>
-              <StatCard icon="⚠️" label="VAT Payable (All Time)" value={fmtSAR(vatCollectedTotal)} color={C.danger} bg={C.dangerLight}/>
+              <StatCard icon="⚠️" label="VAT Payable (Selected Period)" value={fmtSAR(vatCollectedTotal)} color={C.danger} bg={C.dangerLight}/>
               <StatCard icon="📅" label="This Quarter VAT" value={fmtSAR(qVat)} color={C.warning} bg={C.warningLight}/>
               <StatCard icon="📊" label="Total Orders" value={vatSales.length} color={C.success} bg={C.successLight}/>
             </div>
