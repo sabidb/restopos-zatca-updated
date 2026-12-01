@@ -708,15 +708,15 @@ export function InventoryManagement({items,setItems,lang="en",initialTab="overvi
               <option value="0">{_t("0% VAT")}</option>
             </select>
           </div>
-          {amtOnly&&<div style={{display:"grid",gridTemplateColumns:"repeat(3,minmax(0,1fr))",gap:8,marginBottom:10}}>
-            {[[ _t("Pre-VAT amount"),c.subtotal ],[ _t("VAT amount"),c.vatAmount ],[ _t("Grand total"),c.total ]].map(([label,value])=>
-              <label key={label} style={{fontSize:10.5,color:C.textMid,fontWeight:700}}>
-                <div style={{marginBottom:4}}>{label}</div>
-                <input readOnly value={Number(value||0).toFixed(2)} style={{...inSty,width:"100%",fontWeight:800,background:C.bg,textAlign:"right",boxSizing:"border-box"}}/>
+          {c.total>0&&<div style={{display:"grid",gridTemplateColumns:"repeat(3,minmax(0,1fr))",gap:8,marginBottom:10}}>
+            {[[ _t("Pre-VAT amount"),c.subtotal,false ],[ _t("VAT amount"),c.vatAmount,true ],[ _t("Grand total"),c.total,false ]].map(([label,value,isVat])=>
+              <label key={label} style={{fontSize:10.5,color:isVat?C.zatca:C.textMid,fontWeight:isVat?900:700}}>
+                <div style={{marginBottom:4}}>{label}{isVat?" ("+_t("auto")+")":""}</div>
+                <input readOnly value={Number(value||0).toFixed(2)} style={{...inSty,width:"100%",fontWeight:900,fontSize:isVat?16:14,color:isVat?C.zatca:C.text,background:isVat?C.zatcaLight:C.bg,border:isVat?`1.5px solid ${C.zatca}`:`1px solid ${C.border}`,textAlign:"right",boxSizing:"border-box"}}/>
               </label>
             )}
           </div>}
-          {amtOnly&&<div style={{fontSize:11.5,color:C.textMid,marginBottom:10,padding:"6px 10px",background:C.bg,borderRadius:8}}>{_t("Amount-only entry")} — {_t("VAT is extracted from the supplier's inclusive total using KSA 15% rounding. Credit notes use the same positive entry; reports apply the negative sign automatically.")} {_t("Leave the lines below empty, or fill them to itemise instead.")}</div>}
+          {amtOnly&&<div style={{fontSize:11.5,color:C.textMid,marginBottom:10,padding:"6px 10px",background:C.bg,borderRadius:8}}>{_t("VAT is calculated automatically from the total you enter")} ({draft.amountRate===0?_t("0% VAT"):_t("15% standard VAT")}){" — "}{_t("just type the supplier's grand total above.")} {_t("Credit notes use the same positive entry; reports apply the negative sign automatically.")} {_t("Leave the lines below empty, or fill them to itemise instead.")}</div>}
 
           <div style={{fontSize:12.5,fontWeight:800,margin:"6px 0 8px"}}>{_t("Lines")} <span style={{fontWeight:500,color:C.textLight,fontSize:11}}>· {_t("optional — unit cost is ex-VAT; VAT is added on top")}</span></div>
           <div style={{display:"flex",flexDirection:"column",gap:7,marginBottom:10}}>
