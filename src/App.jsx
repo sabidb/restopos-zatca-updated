@@ -19124,6 +19124,21 @@ const vatMenuBtn = (theme) => ({display:"block",width:"100%",textAlign:"left",pa
 function ZATCAVatEngine({lang="en"}) {
   const _t=s=>t(s,lang);
   const period = vatGetCurrentPeriod();
+  // The VAT return is filed per QUARTER, so the engine aggregates the whole
+  // filing quarter (all three months), not just the current month. Keying the
+  // figures to `period` (YYYY-MM) alone made them reset on the 1st of every
+  // month even though the return — and the header labels above — are quarterly.
+  // vatQuarterMonths are the three YYYY-MM keys of the current quarter (always
+  // the same calendar year); inQuarter tests a YYYY-MM-DD sale/purchase date.
+  const vatQuarterMonths = useMemo(() => {
+    const n = new Date();
+    const qs = Math.floor(n.getMonth() / 3) * 3;
+    return [0, 1, 2].map(i => `${n.getFullYear()}-${String(qs + i + 1).padStart(2, "0")}`);
+  }, []);
+  const inQuarter = useCallback(
+    (ds) => typeof ds === "string" && vatQuarterMonths.includes(ds.slice(0, 7)),
+    [vatQuarterMonths]
+  );
 
   // ── State ─────────────────────────────────────────────────
   const [transactions, setTransactions] = useState([]);
@@ -19253,7 +19268,7 @@ function ZATCAVatEngine({lang="en"}) {
     try { closed = (typeof LS!=="undefined" && LS.get && LS.get("restopos_closed_days")) || []; } catch(_) {}
     const closedDates = new Set();
     const fromClosed = closed
-      .filter(d => d && typeof d.date === "string" && d.date.slice(0,7) === period) // YYYY-MM match
+      .filter(d => d && typeof d.date === "string" && inQuarter(d.date)) // whole filing quarter
       .map(d => {
         closedDates.add(d.date);
         const gross = Number(d.revenue) || 0;     // total incl. VAT
@@ -19285,7 +19300,7 @@ function ZATCAVatEngine({lang="en"}) {
     const byDate = {};
     for (const s of sales) {
       if (!s || typeof s.date !== "string") continue;
-      if (s.date.slice(0,7) !== period) continue;         // same month
+      if (!inQuarter(s.date)) continue;                   // whole filing quarter
       if (closedDates.has(s.date)) continue;              // Close-Day snapshot wins (no double count)
       if (s.status && s.status !== "completed") continue; // skip voided / refunded
       const g = Number(s.total) || 0, v = Number(s.vat) || 0;
@@ -19311,22 +19326,38 @@ function ZATCAVatEngine({lang="en"}) {
     });
 
     return [...fromClosed, ...fromLive];
-  }, [period, transactions, salesRevision]); // refresh after sales mutations too
+  }, [inQuarter, transactions, salesRevision]); // refresh after sales mutations too
 
   // Captured purchase documents → recoverable input-VAT entries (opt-in).
   // Empty unless the merchant turned the toggle on, so the default return is
   // identical to before this feature existed.
   const autoPurchaseTx = useMemo(
     () => (canAutoPurchaseVat && autoPurchaseVat)
-      ? purchaseDocsToVatTx(loadPurchaseInvoices(), period)
+      ? purchaseDocsToVatTx(loadPurchaseInvoices()).filter(tx => inQuarter(tx.date))
       : [],
-    [canAutoPurchaseVat, autoPurchaseVat, period, transactions, purchaseRevision]
+    [canAutoPurchaseVat, autoPurchaseVat, inQuarter, transactions, purchaseRevision]
   );
 
-  // Combined list = auto sales + auto purchases (opt-in) + manual entries.
+  // Manual "+ Add Entry" items from the OTHER months of this quarter (the
+  // current month lives in `transactions`). Stored per-month under their own
+  // zatca_vat_YYYY-MM keys, so load them read-only and fold them into the
+  // quarter totals rather than dropping them when the month rolls over.
+  const quarterManualTx = useMemo(() => {
+    const out = [];
+    for (const m of vatQuarterMonths) {
+      if (m === period) continue; // current month already in `transactions`
+      try {
+        const arr = LS.get(`zatca_vat_${m}`);
+        if (Array.isArray(arr)) out.push(...arr.map(tx => ({ ...tx, _pastMonth: true })));
+      } catch (_) {}
+    }
+    return out;
+  }, [vatQuarterMonths, period, salesRevision]);
+
+  // Combined list = auto sales + auto purchases (opt-in) + manual entries (whole quarter).
   const allTx = useMemo(
-    () => [...autoSalesTx, ...autoPurchaseTx, ...transactions].sort((a,b) => a.date.localeCompare(b.date)),
-    [autoSalesTx, autoPurchaseTx, transactions]
+    () => [...autoSalesTx, ...autoPurchaseTx, ...quarterManualTx, ...transactions].sort((a,b) => a.date.localeCompare(b.date)),
+    [autoSalesTx, autoPurchaseTx, quarterManualTx, transactions]
   );
 
   // ── Computed ──────────────────────────────────────────────
