@@ -5936,7 +5936,7 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
       syncUpdatedAt:new Date().toISOString(), // conflict-resolution stamp for cross-device edits
       type:(extraData.orderType||orderType)==="dine-in"?"Dine-in":(extraData.orderType||orderType)==="takeaway"?"Takeaway":"Delivery",
       billType:extraData.billType||"normal",
-      table:selectedTable,customer:customerName,customerPhone,customerAddress,
+      table:selectedTable,customerAddress,
       items:[...cart],
       subtotal,
       discount:totalDiscountAmt||0,
