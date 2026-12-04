@@ -43,3 +43,27 @@ jobs:
       - name: Test firestore.rules
         run: npm test
         working-directory: rules-test
+
+  # The verifyLogin Cloud Function gates every till's device-approval flow, so
+  # it is tested against the real Functions + Firestore + Auth emulators rather
+  # than mocked. test:emulator shells out to firebase-tools via npx and needs a
+  # JRE on PATH.
+  functions-emulator:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: functions/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install
+        run: npm ci
+        working-directory: functions
+      - name: Functions emulator tests
+        run: npm run test:emulator
+        working-directory: functions
