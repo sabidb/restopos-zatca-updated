@@ -5495,12 +5495,16 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
   const [posShowWeigh,setPosShowWeigh]=useState(()=>LS.get("restopos_pos_show_weigh")!==false);
   const [posShowPriceCheck,setPosShowPriceCheck]=useState(()=>LS.get("restopos_pos_show_pricecheck")!==false);
   const [posMultiBill,setPosMultiBill]=useState(()=>LS.get("restopos_pos_multibill")!==false);
+  // "Separate line per scan": OFF by default (===true, not !==false) so every
+  // existing till keeps today's merge-into-qty behaviour until a shop opts in.
+  const [posSeparateLines,setPosSeparateLines]=useState(()=>LS.get("restopos_pos_separate_lines")===true);
   useEffect(()=>{
     const onChange=()=>{
       setPosNameMode(LS.get("restopos_pos_name_lang")||"en");
       setPosShowWeigh(LS.get("restopos_pos_show_weigh")!==false);
       setPosShowPriceCheck(LS.get("restopos_pos_show_pricecheck")!==false);
       setPosMultiBill(LS.get("restopos_pos_multibill")!==false);
+      setPosSeparateLines(LS.get("restopos_pos_separate_lines")===true);
     };
     window.addEventListener("restopos-pos-settings",onChange);
     return ()=>window.removeEventListener("restopos-pos-settings",onChange);
@@ -5729,9 +5733,18 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
     // Weighed item (price is per-kg): open the weight modal. qty carries the
     // weight in kg, so line total (price*qty) stays correct; each weigh is a line.
     if(item.weighed){ setWeighItem(item); setWeighKg(""); return; }
-    // Merge only into a line at the catalogue price — a re-priced line is pinned,
-    // so re-scanning the same item starts a new line (different price = new row).
-    setCart(prev=>{const ex=prev.find(c=>c.id===item.id&&!c.weighed&&!c.priceEdited);if(ex)return prev.map(c=>c===ex?{...c,qty:c.qty+1}:c);return[...prev,{...item,qty:1}];});lastLineRef.current=item.id;showN("+ "+item.name);
+    // "Separate line per scan" ON: every add drops a fresh qty-1 line, so scanning
+    // (or tapping) the same item twice shows two rows instead of qty 2.
+    // OFF (default): merge only into a line at the catalogue price — a re-priced
+    // line is pinned, so re-scanning the same item starts a new line (different
+    // price = new row), exactly as before.
+    setCart(prev=>{
+      if(posSeparateLines) return [...prev,{...item,qty:1}];
+      const ex=prev.find(c=>c.id===item.id&&!c.weighed&&!c.priceEdited);
+      if(ex)return prev.map(c=>c===ex?{...c,qty:c.qty+1}:c);
+      return[...prev,{...item,qty:1}];
+    });
+    lastLineRef.current=item.id;showN("+ "+item.name);
   }
   function confirmWeigh(){
     const w=parseFloat(weighKg);
@@ -5895,7 +5908,11 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
     if(raw!==""&&!/^\d{1,3}$/.test(raw)){ showN("Type a whole number for qty"); return; }
     const q=raw===""?null:parseInt(raw,10);
     setCart(prev=>{
-      const i=prev.findIndex(c=>c.id===targetId&&!c.weighed&&!c.priceEdited);
+      // Target the most-recently-added matching line. In "separate line per scan"
+      // mode several lines share an id, so the + / typed-qty must act on the LAST
+      // one scanned, not the first. In merge mode there is only one, so this is
+      // identical to the old findIndex.
+      let i=-1; for(let x=prev.length-1;x>=0;x--){const c=prev[x];if(c.id===targetId&&!c.weighed&&!c.priceEdited){i=x;break;}}
       if(i<0)return prev;
       if(q===0){lastLineRef.current=null;return prev.filter((_,x)=>x!==i);}
       return prev.map((c,x)=>x===i?{...c,qty:q==null?c.qty+1:q}:c);
@@ -9025,6 +9042,7 @@ function PosSettingsTab({lang="en",invoiceFormat,setInvoiceFormat}){
   const [showWeigh,setShowWeigh]=useState(()=>LS.get("restopos_pos_show_weigh")!==false);
   const [showPriceChk,setShowPriceChk]=useState(()=>LS.get("restopos_pos_show_pricecheck")!==false);
   const [multiBill,setMultiBill]=useState(()=>LS.get("restopos_pos_multibill")!==false);
+  const [sepLines,setSepLines]=useState(()=>LS.get("restopos_pos_separate_lines")===true);
   const [saved,setSaved]=useState("");
   const flash=(m)=>{setSaved(m);setTimeout(()=>setSaved(""),1600);};
   const announce=()=>{try{window.dispatchEvent(new CustomEvent("restopos-pos-settings"));}catch(e){}};
@@ -9034,6 +9052,7 @@ function PosSettingsTab({lang="en",invoiceFormat,setInvoiceFormat}){
   const saveWeigh=(v)=>{setShowWeigh(v);LS.set("restopos_pos_show_weigh",v);announce();flash("Saved ✓");};
   const savePriceChk=(v)=>{setShowPriceChk(v);LS.set("restopos_pos_show_pricecheck",v);announce();flash("Saved ✓");};
   const saveMultiBill=(v)=>{setMultiBill(v);LS.set("restopos_pos_multibill",v);announce();flash("Saved ✓");};
+  const saveSepLines=(v)=>{setSepLines(v);LS.set("restopos_pos_separate_lines",v);announce();flash("Saved ✓");};
   const row={display:"flex",justifyContent:"space-between",alignItems:"center",gap:12,padding:"14px 0",borderBottom:"1px solid #EEF2F6"};
   const label=(t,d)=><div style={{maxWidth:360}}><div style={{fontSize:14,fontWeight:700,color:"#1A3A5C"}}>{t}</div><div style={{fontSize:12,color:"#6B7A8D",marginTop:2,lineHeight:1.4}}>{d}</div></div>;
   const seg=(opts,val,on)=><div style={{display:"flex",gap:6,flexShrink:0}}>{opts.map(([v,lbl])=><button key={v} onClick={()=>on(v)} style={{padding:"8px 14px",borderRadius:9,border:`1.5px solid ${val===v?"#1A6B4A":"#D5DEE8"}`,background:val===v?"#1A6B4A":"#fff",color:val===v?"#fff":"#5A7A9A",fontFamily:"inherit",fontSize:13,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap"}}>{lbl}</button>)}</div>;
@@ -9065,6 +9084,10 @@ function PosSettingsTab({lang="en",invoiceFormat,setInvoiceFormat}){
       <div style={row}>
         {label("Price check button (F3)","Shows the F3 price-lookup window so a cashier can check a price without adding the item.")}
         {seg([[true,"On"],[false,"Off"]],showPriceChk,savePriceChk)}
+      </div>
+      <div style={row}>
+        {label("Separate line per scan","Each scan — or tap — adds the item on its own new row instead of increasing the quantity of the matching row. Off (default) keeps scanning the same item twice as quantity 2.")}
+        {seg([[true,"On"],[false,"Off"]],sepLines,saveSepLines)}
       </div>
       <div style={{...row,borderBottom:"none"}}>
         {label("Multiple bills (Bill 1–5)","Lets the cashier park up to 5 bills at once. Off keeps a single running bill.")}
