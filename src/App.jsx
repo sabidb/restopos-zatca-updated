@@ -119,17 +119,36 @@ if (import.meta.env.VITE_USE_EMULATORS) {
 const BACKEND_URL = (import.meta.env.VITE_BACKEND_URL || "https://zatca-service-82816670819.me-central1.run.app").replace(/\/$/, "");
 
 const _HTTP_CODE_MAP = { 400: "functions/invalid-argument", 401: "functions/unauthenticated", 403: "functions/permission-denied", 404: "functions/not-found", 410: "functions/deadline-exceeded", 429: "functions/resource-exhausted" };
-async function callBackend(endpoint, data) {
-  const headers = await zatcaAuthHeaders();
-  const res = await fetch(`${BACKEND_URL}/${endpoint}`, { method: "POST", headers, body: JSON.stringify(data) });
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok) { const err = new Error(json.error || `Request failed (${res.status})`); err.code = _HTTP_CODE_MAP[res.status] || "functions/internal"; throw err; }
-  return { data: json };
+async function callBackend(endpoint, data, { retryOnNetworkError = false } = {}) {
+  const attempt = async () => {
+    const headers = await zatcaAuthHeaders();
+    const res = await fetch(`${BACKEND_URL}/${endpoint}`, { method: "POST", headers, body: JSON.stringify(data) });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) { const err = new Error(json.error || `Request failed (${res.status})`); err.code = _HTTP_CODE_MAP[res.status] || "functions/internal"; throw err; }
+    return { data: json };
+  };
+  try { return await attempt(); }
+  catch (e) {
+    // Retry ONCE, and only for a genuine network-level failure: fetch threw, so
+    // there is no HTTP status (a Cloud Run cold start, a transient blip, or a CORS
+    // rejection worth a second try after warm-up). Never retry an HTTP error — those
+    // carry a mapped `code` and are deterministic — and only when the caller opted in
+    // (idempotent reads), so a write is never silently double-submitted.
+    const isNetworkError = e && e.code === undefined;
+    const online = typeof navigator === "undefined" || navigator.onLine !== false;
+    if (retryOnNetworkError && isNetworkError && online) {
+      await new Promise((r) => setTimeout(r, 1500));
+      return await attempt();
+    }
+    throw e;
+  }
 }
 
-const verifyLoginFn = (data) => callBackend("auth/login", data);
+// Login and password-reset are idempotent reads, so they opt into the one network
+// retry above — it rides out a Cloud Run cold start instead of failing the till.
+const verifyLoginFn = (data) => callBackend("auth/login", data, { retryOnNetworkError: true });
 const setClientCredentialsFn = (data) => callBackend("auth/set-credentials", data);
-const requestPasswordResetFn = (data) => callBackend("auth/request-reset", data);
+const requestPasswordResetFn = (data) => callBackend("auth/request-reset", data, { retryOnNetworkError: true });
 const resetPasswordWithOtpFn = (data) => callBackend("auth/reset-password", data);
 const aiChatFn = (data) => callBackend("ai/chat", data);
 const qzSignFn = (data) => callBackend("printer/qz-sign", data);
@@ -1708,7 +1727,7 @@ function ClientLogin({license,onSuccess,onForgotPassword,onBack,onTryTrial}){
     try{
       try{await ensureSignedIn();}catch(e){/* offline */}
       const res=await withTimeout(verifyLoginFn({licenseKey:licKey,username:enteredUser,password,
-        deviceId:getDeviceId(),deviceLabel:getDeviceLabel()}),8000,"login verify");
+        deviceId:getDeviceId(),deviceLabel:getDeviceLabel()}),20000,"login verify");
       const result=res.data;
       if(result?.deviceStatus==="pending")return false; // still waiting; keep polling
       if(result?.token){
@@ -1810,7 +1829,7 @@ function ClientLogin({license,onSuccess,onForgotPassword,onBack,onTryTrial}){
           let result;
           try{
             const res=await withTimeout(verifyLoginFn({licenseKey:licKey,username:enteredUser,password,
-              deviceId:getDeviceId(),deviceLabel:getDeviceLabel()}),8000,"login verify");
+              deviceId:getDeviceId(),deviceLabel:getDeviceLabel()}),20000,"login verify");
             result=res.data;
           }catch(fnErr){
             const msg=fnErr?.message||"Login failed.";
@@ -1825,7 +1844,9 @@ function ClientLogin({license,onSuccess,onForgotPassword,onBack,onTryTrial}){
             }else if(fnErr?.code==="functions/invalid-argument"){
               setError("Please enter your username, license key and password.");
             }else{
-              setError("⚠️ Couldn't reach the server to verify your login. Check your internet. Error: "+msg);
+              setError((typeof navigator!=="undefined"&&navigator.onLine===false)
+                ? "📴 This device appears to be offline. Check its internet connection and try again."
+                : "⚠️ Can't reach the RestoPOS server right now — this is usually a temporary server hiccup. Wait a few seconds and try again; if it keeps happening, contact support. (technical: "+msg+")");
             }
             setLoading(false);diagnosed=true;return;
           }
@@ -1868,7 +1889,9 @@ function ClientLogin({license,onSuccess,onForgotPassword,onBack,onTryTrial}){
           setLoading(false);
           return;
         }catch(e){
-          setError("⚠️ Couldn't reach the server to verify your login. Check your internet. Error: "+e.message);
+          setError((typeof navigator!=="undefined"&&navigator.onLine===false)
+            ? "📴 This device appears to be offline. Check its internet connection and try again."
+            : "⚠️ Can't reach the RestoPOS server right now — this is usually a temporary server hiccup. Wait a few seconds and try again; if it keeps happening, contact support. (technical: "+e.message+")");
           setLoading(false);return;
         }
       }
@@ -18152,7 +18175,12 @@ export default function App(){
     // recovers whenever the cloud simply holds more products than this device.
     // It never shrinks the local list, so a healthy till is unaffected.
     setTimeout(()=>{
-      hydrateCatalogueFromCloud().catch(e=>console.warn("[Catalogue] boot hydrate failed:",e.message));
+      // PULL first (never shrinks local), THEN auto-migrate a large catalogue onto
+      // the subcollection so it stops riding the 350 KB blob cap — the automatic
+      // version of "Sync Now", which clients were never reliably pressing.
+      hydrateCatalogueFromCloud()
+        .then(()=>autoMigrateCatalogueIfNeeded())
+        .catch(e=>console.warn("[Catalogue] boot hydrate/migrate failed:",e.message));
     },9800);
     setTimeout(async()=>{
       try{
@@ -18744,6 +18772,57 @@ export default function App(){
       return {ok:true,changed:cloudLen!==localLen,cloud:cloudLen,local:localLen};
     }
     return {ok:true,changed:false,cloud:cloudLen,local:localLen};
+  }
+  // Auto-migrate a client onto the catalogue subcollection when their product
+  // list is large enough to risk the 350 KB client_data blob cap. Migration used
+  // to require a manual "Sync Now" / operator console step; a client who never ran
+  // it stayed on the capped blob, so once the catalogue outgrew 350 KB it silently
+  // stopped reaching the cloud and could "come back as 5" after a wipe/reinstall.
+  //
+  // Safety (this touches tenant data, so order matters):
+  //   1. PULL runs first — this function is called AFTER hydrateCatalogueFromCloud,
+  //      which never shrinks the local list — so a stale/damaged device is healed
+  //      from the cloud before we ever consider pushing.
+  //   2. We only PUSH a meaningfully large local list, so a tiny or already-damaged
+  //      device can never overwrite a healthy cloud catalogue.
+  //   3. Backfill is additive (set-by-id); it never deletes a subcollection doc.
+  //   4. The flag is flipped ON only AFTER a clean backfill, so reads switch to the
+  //      subcollection only once it is fully populated.
+  // Best-effort and idempotent: safe to run on every boot.
+  async function autoMigrateCatalogueIfNeeded(){
+    try{
+      const lk=license?.licenseKey||LS.get("restopos_license_v2")?.licenseKey;
+      if(!lk) return;
+      if(catalogueSubOn()) return;                        // already on the subcollection
+      if(typeof navigator!=="undefined" && navigator.onLine===false) return; // offline — try next boot
+      setCatalogueLicense(lk);
+      // PULL first. If the cloud subcollection already holds at least as much as
+      // this device, an earlier backfill already migrated the account — just flip
+      // the flag so reads/writes use it, and never push a smaller local list over it.
+      let cloud=[];
+      try{ cloud=await loadCatalogueCloud(); }
+      catch(e){ return; }                                 // not authed yet / offline — retry next boot
+      const local=LS.get("restopos_items")||[];
+      if(cloud.length>0 && cloud.length>=local.length){
+        try{ setCatalogueSubEnabled(true); }catch(_){}
+        return;
+      }
+      // Only migrate a MEANINGFULLY LARGE local list. A small catalogue fits inside
+      // the blob and is already safe; migrating a tiny (possibly already-damaged)
+      // list adds no protection and risks enshrining a bad state. Trigger at ~60% of
+      // the 350 KB per-key budget (migrate BEFORE the wall), with a count fallback.
+      let bytes=0; try{ bytes=new TextEncoder().encode(JSON.stringify(local)).length; }catch(_){ bytes=0; }
+      const atRisk = bytes>=210000 || local.length>=1000;
+      if(!atRisk) return;
+      // PUSH: additive backfill, then flip the flag only on success (a failed
+      // backfill throws out of backfillCatalogue, so the flag stays off and we
+      // retry next boot rather than switching reads to a half-filled subcollection).
+      const r=await backfillCatalogue(local);
+      if(r && r.written>0){
+        try{ setCatalogueSubEnabled(true); }catch(_){}
+        console.log(`[Catalogue] auto-migrated ${r.written} products into the subcollection; the 350 KB blob cap no longer applies to this account.`);
+      }
+    }catch(e){ console.warn("[Catalogue] auto-migrate skipped:",e&&e.message); }
   }
   // User-facing recovery action (wired to the "Recover" button on Menu Items).
   async function recoverCatalogueUI(){
