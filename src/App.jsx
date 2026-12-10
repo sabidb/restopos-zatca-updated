@@ -9336,7 +9336,7 @@ function CategoryManager({categories,saveCategories,items,setItems}){
 // ═══════════════════════════════════════════════════════════════════
 // CREATE — Menu Management
 // ═══════════════════════════════════════════════════════════════════
-function Create({items,setItems,promos,setPromos,lang="en"}){
+function Create({items,setItems,promos,setPromos,lang="en",onRecoverCatalogue}){
   const _t=s=>t(s,lang);
   const [tab,setTab]=useState("items");const [showItemModal,setShowItemModal]=useState(false);const [editItem,setEditItem]=useState(null);const [showBarcodeModal,setShowBarcodeModal]=useState(false);const [barcodeItem,setBarcodeItem]=useState(null);const [barcodeInput,setBarcodeInput]=useState("");const [showPromoModal,setShowPromoModal]=useState(false);const [editPromo,setEditPromo]=useState(null);
   const [categories,setCategories]=useState(()=>LS.get("restopos_categories")||SEED_CATEGORIES);const [newCat,setNewCat]=useState("");
@@ -9553,7 +9553,7 @@ function Create({items,setItems,promos,setPromos,lang="en"}){
         </div>}
     </Modal>}
     <div style={{display:"flex",gap:8,marginBottom:20}}>{[[`items`,`🍔 ${_t("Items")}`],[`categories`,`📂 ${_t("Categories")}`],[`promos`,`🏷️ ${_t("Promo Codes")}`]].map(([id,label])=><button key={id} onClick={()=>setTab(id)} style={{padding:"8px 16px",borderRadius:8,border:`1.5px solid ${tab===id?C.primary:C.border}`,background:tab===id?C.primaryLight:"#fff",color:tab===id?C.primary:C.textMid,fontFamily:"inherit",fontSize:13,fontWeight:600,cursor:"pointer"}}>{label}</button>)}</div>
-    {tab==="items"&&<Card><div style={{display:"flex",justifyContent:"space-between",marginBottom:16,gap:8,flexWrap:"wrap"}}><div style={{fontSize:15,fontWeight:700}}>{_t("Menu Items")} ({filteredItems.length}{filteredItems.length!==items.length?`/${items.length}`:""})</div><div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>{bulkTx&&(bulkTx.running?<span style={{fontSize:11,color:C.textMid,fontWeight:600}}>🌐 {bulkTx.done}/{bulkTx.total}…</span>:<span style={{fontSize:11,color:C.success,fontWeight:600}}>✓ {bulkTx.filled} filled{bulkTx.failed?` · ${bulkTx.failed} failed`:""}</span>)}<Btn size="sm" variant="outline" onClick={runBulkTranslate} disabled={!!(bulkTx&&bulkTx.running)} title="Fill missing English/Arabic names automatically">🌐 {_t("Translate")}</Btn><Btn size="sm" variant="outline" onClick={()=>setShowImport(true)}>📥 {_t("Import")}</Btn>{dupRemovable>0&&<Btn size="sm" variant="outline" onClick={()=>setShowDupes(true)} title={_t("Find and remove duplicate products (same name, barcode & price)")}>🧹 {_t("Duplicates")} ({dupRemovable})</Btn>}<Btn size="sm" onClick={()=>openItemModal()}>+ {_t("New")}</Btn></div></div>
+    {tab==="items"&&<Card><div style={{display:"flex",justifyContent:"space-between",marginBottom:16,gap:8,flexWrap:"wrap"}}><div style={{fontSize:15,fontWeight:700}}>{_t("Menu Items")} ({filteredItems.length}{filteredItems.length!==items.length?`/${items.length}`:""})</div><div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>{bulkTx&&(bulkTx.running?<span style={{fontSize:11,color:C.textMid,fontWeight:600}}>🌐 {bulkTx.done}/{bulkTx.total}…</span>:<span style={{fontSize:11,color:C.success,fontWeight:600}}>✓ {bulkTx.filled} filled{bulkTx.failed?` · ${bulkTx.failed} failed`:""}</span>)}<Btn size="sm" variant="outline" onClick={runBulkTranslate} disabled={!!(bulkTx&&bulkTx.running)} title="Fill missing English/Arabic names automatically">🌐 {_t("Translate")}</Btn><Btn size="sm" variant="outline" onClick={()=>setShowImport(true)}>📥 {_t("Import")}</Btn>{onRecoverCatalogue&&<Btn size="sm" variant="outline" onClick={onRecoverCatalogue} title={_t("Missing products? Reload the full catalogue from the cloud.")}>☁️ {_t("Recover")}</Btn>}{dupRemovable>0&&<Btn size="sm" variant="outline" onClick={()=>setShowDupes(true)} title={_t("Find and remove duplicate products (same name, barcode & price)")}>🧹 {_t("Duplicates")} ({dupRemovable})</Btn>}<Btn size="sm" onClick={()=>openItemModal()}>+ {_t("New")}</Btn></div></div>
       <div style={{display:"flex",gap:8,marginBottom:14,flexWrap:"wrap"}}>
         <div style={{flex:1,minWidth:180,position:"relative"}}>
           <span style={{position:"absolute",left:12,top:"50%",transform:"translateY(-50%)",fontSize:14,color:C.textLight}}>🔍</span>
@@ -18002,6 +18002,15 @@ export default function App(){
           // restopos_client_creds is restored by restoreFromFirestore via SYNC_KEYS
           console.log("[Sync] Data restored from cloud on new device!");
         }
+        // Pull the large catalogue subcollection too. The restored blob only
+        // carries the pre-cutover item list (sync.js refuses to blob-sync a
+        // catalogue over 350 KB), so without this the full catalogue stays
+        // stranded in client_data/{lk}/catalogue on a freshly-restored device —
+        // this is the "7000 products came back as 5" bug.
+        try{
+          const r=await hydrateCatalogueFromCloud();
+          if(r.changed) console.log("[Catalogue] Hydrated",r.cloud,"products from cloud subcollection after restore");
+        }catch(e){console.warn("[Catalogue] hydrate-after-restore failed:",e.message);}
       });
     }else{
       // Existing device — sync current data to cloud in background
@@ -18038,14 +18047,17 @@ export default function App(){
     // Operator cutover hook: run `await window.__restoposCatalogueBackfill()` in the
     // console to copy this device's catalogue into the subcollection (idempotent).
     try{ if(typeof window!=="undefined"){ window.__restoposCatalogueBackfill=async()=>{ setCatalogueLicense(savedLic.licenseKey); const r=await backfillCatalogue(LS.get("restopos_items")||[]); console.log("[Catalogue] backfill result:",r); return r; }; } }catch(e){}
-    if(catalogueSubOn()){
-      setTimeout(async()=>{
-        try{
-          const cloudItems=await loadCatalogueCloud();
-          if(cloudItems.length){ LS.set("restopos_items",cloudItems); _setItems(cloudItems); }
-        }catch(e){console.warn("[Catalogue] hydrate failed:",e.message);}
-      },9800);
-    }
+    // Hydrate the catalogue subcollection on EVERY boot (self-guarding). This
+    // used to run only `if(catalogueSubOn())`, but that flag is read synchronously
+    // at mount — BEFORE restoreFromFirestore() has restored it on a freshly
+    // cleared/reinstalled device — so the check was false and the full catalogue
+    // was never pulled, leaving the till stuck on the stale 5-item blob.
+    // hydrateCatalogueFromCloud() re-checks the (now-restored) flag and also
+    // recovers whenever the cloud simply holds more products than this device.
+    // It never shrinks the local list, so a healthy till is unaffected.
+    setTimeout(()=>{
+      hydrateCatalogueFromCloud().catch(e=>console.warn("[Catalogue] boot hydrate failed:",e.message));
+    },9800);
     setTimeout(async()=>{
       try{
         const localDocs=loadPurchaseInvoices(), localPOs=loadPurchaseOrders();
@@ -18529,6 +18541,45 @@ export default function App(){
   // Throttle the auto-sync that runs when a report screen opens, so navigating
   // between report tabs doesn't fire a cloud round-trip every time.
   const _reportSyncAtRef=useRef(0);
+  // ── Catalogue subcollection hydrate / recovery ─────────────────────────────
+  // A large catalogue (supermarket-sized) lives in client_data/{lk}/catalogue —
+  // one document per product — NOT in the 350 KB client_data blob. A freshly
+  // restored device only gets the blob (a stale, pre-cutover item list), so the
+  // full catalogue must be pulled from the subcollection. This runs after every
+  // restore/sync and backs the in-app "Recover" button. It NEVER shrinks the
+  // local list: it applies the cloud copy only when the cloud holds at least as
+  // many products (strictly more on the automatic path), so a normal device with
+  // recent local edits is never clobbered.
+  async function hydrateCatalogueFromCloud({force=false}={}){
+    const lk=license?.licenseKey||LS.get("restopos_license_v2")?.licenseKey;
+    if(!lk) return {ok:false,reason:"no-license"};
+    setCatalogueLicense(lk);
+    let cloudItems=[];
+    try{ cloudItems=await loadCatalogueCloud(); }
+    catch(e){ return {ok:false,reason:"load-failed",error:e&&e.message}; }
+    const localLen=(LS.get("restopos_items")||[]).length;
+    const cloudLen=cloudItems.length;
+    const apply=force ? (cloudLen>0 && cloudLen>=localLen) : (cloudLen>localLen);
+    if(apply){
+      LS.set("restopos_items",cloudItems);
+      _setItems(cloudItems);
+      // Persist the mode locally so later boots hydrate without hitting the race.
+      if(!catalogueSubOn()){ try{ setCatalogueSubEnabled(true); }catch(e){} }
+      return {ok:true,changed:cloudLen!==localLen,cloud:cloudLen,local:localLen};
+    }
+    return {ok:true,changed:false,cloud:cloudLen,local:localLen};
+  }
+  // User-facing recovery action (wired to the "Recover" button on Menu Items).
+  async function recoverCatalogueUI(){
+    const lk=license?.licenseKey||LS.get("restopos_license_v2")?.licenseKey;
+    if(!lk){ alert("No licence on this device yet."); return; }
+    if(!isOnline){ alert("You're offline. Connect to the internet and try again."); return; }
+    const before=(LS.get("restopos_items")||[]).length;
+    const r=await hydrateCatalogueFromCloud({force:true});
+    if(!r.ok){ alert("Could not reach the cloud catalogue. Check your connection and try again."); return; }
+    if(r.changed){ alert(`Recovered ${r.cloud} products from the cloud (this device was showing ${before}). Reloading…`); setTimeout(()=>window.location.reload(),500); }
+    else { alert(`The cloud catalogue has ${r.cloud} product(s) — nothing more to restore (this device already shows ${before}).`); }
+  }
   async function doManualSync(){
     if(syncState.busy)return;
     const lk=license?.licenseKey||LS.get("restopos_license_v2")?.licenseKey;
@@ -18540,6 +18591,10 @@ export default function App(){
       //    the cloud so this device gains the other tills' records without losing
       //    its own. restoreFromFirestore writes the merged result into localStorage.
       const restored=await restoreFromFirestore(lk);
+      // Also pull the large catalogue subcollection — products live there, not in
+      // the 350 KB blob — so Sync doubles as catalogue recovery for a device that
+      // came up showing a stale, shrunken item list.
+      let catChanged=false; try{ const cr=await hydrateCatalogueFromCloud(); catChanged=!!cr.changed; }catch(e){}
       // 2) PUSH the merged local state back up, so the cloud now holds the union
       //    too and the OTHER devices pull everything on their next sync.
       for(const k of SYNC_KEYS){
@@ -18549,9 +18604,9 @@ export default function App(){
       }
       const now=new Date().toISOString();
       try{ localStorage.setItem("restopos_last_sync",JSON.stringify(now)); }catch(e){}
-      setSyncState({busy:false,at:now,msg:restored?"Synced · new data pulled":"Synced ✓"});
+      setSyncState({busy:false,at:now,msg:(restored||catChanged)?"Synced · new data pulled":"Synced ✓"});
       // If the pull actually changed local data, reload so every screen shows it.
-      if(restored){ setTimeout(()=>window.location.reload(),700); }
+      if(restored||catChanged){ setTimeout(()=>window.location.reload(),700); }
       else { setTimeout(()=>setSyncState(s=>({...s,msg:""})),2500); }
     }catch(e){
       setSyncState(s=>({...s,busy:false,msg:"Sync failed — check connection"}));
@@ -18945,7 +19000,7 @@ export default function App(){
         {screen==="dashboard"&&<Dashboard sales={allSales} items={items} license={license} lang={lang}/>}
         {screen==="pos"&&<POS items={items} setItems={setItems} sales={sales} setSales={setSales} tables={tables} setTables={setTables} promos={promos} license={license} lang={lang} currentUser={currentUser}/>}
         {screen==="settings"&&<Settings company={company} setCompany={setCompany} tables={tables} setTables={setTables} license={license} onClearLicense={handleClearLicense} onSwitchAccount={handleSwitchAccount} pins={pins} setPins={setPins} invoiceFormat={invoiceFormat} setInvoiceFormat={setInvoiceFormat} lang={lang} onLangChange={handleLangChange} sales={allSales} items={items}/>}
-        {screen==="create"&&<Create items={items} setItems={setItems} promos={promos} setPromos={setPromos} lang={lang}/>}
+        {screen==="create"&&<Create items={items} setItems={setItems} promos={promos} setPromos={setPromos} lang={lang} onRecoverCatalogue={recoverCatalogueUI}/>}
         {screen==="transactions"&&<Transactions sales={allSales} setSales={setSales} license={license} lang={lang} autoSyncStatus={autoSyncStatus} archiveIndex={archiveIndex} fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} cloudError={cloudError}/>}
         {/* P&L moved to Financials tab */}
         {screen==="financials"&&<FinancialReports sales={allSales} items={items} license={license} lang={lang} archiveIndex={archiveIndex} fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} cloudError={cloudError}/>}
