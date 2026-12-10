@@ -21,10 +21,14 @@ const nameKey = (name, category) =>
  * @param rows parsed import rows (objects with name/price/category/barcode/…)
  * @param existingItems current catalogue
  * @param opts.updateExisting when true, matched rows become updates; else skipped
+ * @param opts.requireItemId when true, rows with a blank itemId are skipped
+ *        (reason "missing-item-id"). Set only when an Item ID column is mapped,
+ *        so imports without that column are unaffected.
  * @returns { create[], update[], skip[], summary } — entries carry { row, index, existing?, reason }
  */
 export function classifyImport(rows = [], existingItems = [], opts = {}) {
   const updateExisting = !!opts.updateExisting;
+  const requireItemId = !!opts.requireItemId;
 
   const byBarcode = new Map();
   const byName = new Map();
@@ -39,6 +43,12 @@ export function classifyImport(rows = [], existingItems = [], opts = {}) {
   const create = [], update = [], skip = [];
 
   (rows || []).forEach((row, index) => {
+    // 0) when an Item ID column is mapped, a row with a blank itemId is skipped.
+    if (requireItemId && normCode(row.itemId) === "") {
+      skip.push({ row, index, reason: "missing-item-id" });
+      return;
+    }
+
     const bc = normCode(row.barcode);
     const nk = nameKey(row.name, row.category);
 
@@ -67,6 +77,7 @@ export function classifyImport(rows = [], existingItems = [], opts = {}) {
       skip: skip.length,
       duplicateInFile: skip.filter((s) => s.reason === "duplicate-in-file").length,
       existingSkipped: skip.filter((s) => s.reason === "exists-skipped").length,
+      missingItemId: skip.filter((s) => s.reason === "missing-item-id").length,
     },
   };
 }
@@ -94,6 +105,7 @@ export function mergeUpdate(existing, row) {
     price: num(row.price, existing.price),
     cost: num(row.cost, existing.cost),
     barcode: str(row.barcode, existing.barcode),
+    itemId: str(row.itemId, existing.itemId),
     // deliberately NOT touched: stock, id, active, barcodes
   };
 }

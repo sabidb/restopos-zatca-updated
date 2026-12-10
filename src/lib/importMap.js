@@ -7,6 +7,7 @@
 
 /** Target product fields and the header names we auto-match them to. */
 export const IMPORT_FIELDS = [
+  { key: "itemId",   label: "Item ID",                required: false, aliases: ["item id", "itemid", "product id", "prod id", "article id", "article number"] },
   { key: "name",     label: "Product name (English)", required: true,  aliases: ["name", "product", "item", "english name", "name en", "product name", "item name", "description"] },
   { key: "nameAr",   label: "Arabic name",            required: false, aliases: ["namear", "name ar", "arabic", "arabic name", "name arabic", "الاسم", "اسم", "الاسم بالعربي"] },
   { key: "category", label: "Category",               required: false, aliases: ["category", "cat", "group", "department", "dept", "type"] },
@@ -26,15 +27,23 @@ export function suggestMapping(headers = []) {
   const nh = headers.map(norm);
   const used = new Set();
   const mapping = {};
+  for (const f of IMPORT_FIELDS) mapping[f.key] = -1;
   const pick = (test) => {
     for (let i = 0; i < nh.length; i++) if (!used.has(i) && test(nh[i])) return i;
     return -1;
   };
+  // Pass 1 — exact alias matches for EVERY field first, so an exact match always
+  // beats another field's loose contains match (e.g. an "Item" column is the
+  // product name, and must not be stolen by the "Item ID" field's contains test).
   for (const f of IMPORT_FIELDS) {
-    let idx = pick((h) => f.aliases.includes(h));
-    if (idx < 0) idx = pick((h) => h !== "" && f.aliases.some((a) => h.includes(a) || a.includes(h)));
-    if (idx >= 0) used.add(idx);
-    mapping[f.key] = idx;
+    const idx = pick((h) => f.aliases.includes(h));
+    if (idx >= 0) { mapping[f.key] = idx; used.add(idx); }
+  }
+  // Pass 2 — fill still-unmapped fields with a contains match on leftover columns.
+  for (const f of IMPORT_FIELDS) {
+    if (mapping[f.key] >= 0) continue;
+    const idx = pick((h) => h !== "" && f.aliases.some((a) => h.includes(a) || a.includes(h)));
+    if (idx >= 0) { mapping[f.key] = idx; used.add(idx); }
   }
   return mapping;
 }

@@ -61,3 +61,32 @@ test("mergeUpdate never touches stock/id/active and blanks don't erase", () => {
   assert.equal(merged.cost, 2);         // blank kept existing
   assert.equal(merged.price, 7);        // updated
 });
+
+test("requireItemId skips rows with a blank itemId (count in summary.missingItemId)", () => {
+  const rows = [
+    { itemId: "A-1", name: "Juice", category: "Drinks", price: "7", barcode: "9991" },
+    { itemId: "",    name: "No ID", category: "Drinks", price: "3", barcode: "9992" }, // skipped
+    { itemId: "A-2", name: "Chips", category: "Snacks", price: "4", barcode: "9993" },
+  ];
+  const plan = classifyImport(rows, [], { requireItemId: true });
+  assert.equal(plan.summary.create, 2);
+  assert.equal(plan.summary.missingItemId, 1);
+  assert.deepEqual(plan.create.map((e) => e.row.name), ["Juice", "Chips"]);
+  assert.equal(plan.skip.find((s) => s.reason === "missing-item-id").row.name, "No ID");
+});
+
+test("without requireItemId, blank itemId rows are NOT skipped (unchanged behaviour)", () => {
+  const rows = [{ itemId: "", name: "No ID", category: "Drinks", price: "3", barcode: "9992" }];
+  const plan = classifyImport(rows, []); // no requireItemId
+  assert.equal(plan.summary.create, 1);
+  assert.equal(plan.summary.missingItemId, 0);
+});
+
+test("mergeUpdate carries itemId and a blank cell never erases an existing itemId", () => {
+  const existing = { id: 1, name: "Pepsi", category: "Drinks", price: 5, cost: 2, stock: 120, barcode: "6281000", itemId: "A-100", active: true };
+  const merged = mergeUpdate(existing, { name: "Pepsi", price: "6", itemId: "A-999" });
+  assert.equal(merged.itemId, "A-999"); // updated
+  const merged2 = mergeUpdate(existing, { name: "Pepsi", price: "6", itemId: "" });
+  assert.equal(merged2.itemId, "A-100"); // blank does not erase
+  assert.equal(merged2.stock, 120);      // stock still untouched
+});

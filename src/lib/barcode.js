@@ -53,6 +53,35 @@ export function findAllByBarcode(items, code) {
 }
 
 /**
+ * Does this product match a scanned/typed `code` by its business `itemId`?
+ * `itemId` is a separate field from the internal row `id` and from barcodes;
+ * it is absent on older/restaurant items, which simply never match here.
+ */
+export function matchesItemId(item, code) {
+  const c = normCode(code);
+  return c !== "" && normCode(item?.itemId) === c;
+}
+
+/**
+ * Till scan match: a product matches when the code is one of its barcodes OR
+ * its itemId. Used by the scan-to-cart and scan-popup paths so a cashier can
+ * scan a barcode or key in the item's ID interchangeably. Barcode semantics are
+ * unchanged; this only widens matching to also accept itemId.
+ */
+export function findByScan(items, code) {
+  const c = normCode(code);
+  if (c === "") return null;
+  return (items || []).find((i) => matchesBarcode(i, c) || matchesItemId(i, c)) || null;
+}
+
+/** All products matching `code` by barcode OR itemId. */
+export function findAllByScan(items, code) {
+  const c = normCode(code);
+  if (c === "") return [];
+  return (items || []).filter((i) => matchesBarcode(i, c) || matchesItemId(i, c));
+}
+
+/**
  * Parse a user-entered multi-barcode string (comma / space / semicolon / newline
  * separated) into { primary, extra[] }. The first code becomes the primary
  * `barcode`; the rest go to `barcodes[]`. De-duped, order preserved.
