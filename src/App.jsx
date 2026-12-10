@@ -1294,6 +1294,24 @@ async function restoreFromFirestore(licenseKey){
         if(changed){ localStorage.setItem(key, JSON.stringify(value)); restored++; }
       }catch(e){ console.warn("[Restore] Error on",key,e&&e.message); }
     });
+    // Also pull the large product catalogue from its subcollection. Products for
+    // a sizeable shop live in client_data/{lk}/catalogue, NOT the restored blob
+    // (the blob only carries a stale, pre-cutover item list, because sync.js
+    // refuses to blob-sync a catalogue over 350 KB). Without this, every restore
+    // path — new device, manual Sync, the Settings → Backup "restore", the cloud
+    // backup card — would bring back only a handful of items. Apply it only when
+    // the cloud has MORE than we hold locally, so a healthy device is never shrunk.
+    try{
+      setCatalogueLicense(licenseKey);
+      const cloudItems=await loadCatalogueCloud();
+      let localLen=0; try{ localLen=(JSON.parse(localStorage.getItem("restopos_items")||"[]")||[]).length; }catch(_){}
+      if(cloudItems&&cloudItems.length>localLen){
+        localStorage.setItem("restopos_items",JSON.stringify(cloudItems));
+        try{ localStorage.setItem(CATALOGUE_FLAG_KEY,"true"); }catch(_){}
+        restored++;
+        console.log(`[Catalogue] Restored ${cloudItems.length} products from the cloud subcollection`);
+      }
+    }catch(e){ console.warn("[Restore] catalogue subcollection pull failed:",e&&e.message); }
     console.log(`[Sync] Restored ${restored} keys from Firestore`);
     return restored>0;
   }catch(e){
@@ -14927,6 +14945,28 @@ function CloudSyncStatus(){
 function BackupManager({sales,items,lang="en"}){
   const _t=s=>t(s,lang);
   const [lastBackup,setLastBackup]=useState(()=>LS.get("restopos_last_backup")||null);
+  // Desktop app keeps automatic daily snapshots on the PC (see main.js). List them
+  // here so an owner can roll back without hunting for a file. No-op in a browser.
+  const isDesktop=(typeof window!=="undefined")&&window.electronAPI&&typeof window.electronAPI.listLocalBackups==="function";
+  const [localBackups,setLocalBackups]=useState([]);
+  useEffect(()=>{ if(!isDesktop)return; window.electronAPI.listLocalBackups().then(r=>{ if(r&&r.success)setLocalBackups(r.data||[]); }).catch(()=>{}); },[isDesktop]);
+  async function restoreLocalBackup(name){
+    try{
+      const r=await window.electronAPI.readLocalBackup(name);
+      if(!r||!r.success){ alert("Could not read that backup: "+((r&&r.error)||"unknown")); return; }
+      const data=r.data;
+      const count=(data&&data.itemCount!=null)?data.itemCount:"?";
+      if(!confirm(`Restore from ${name}?\nThis snapshot holds ${count} product(s) and will OVERWRITE the current data on this device.`))return;
+      if(data&&data.keys){ for(const k in data.keys){ if(k&&k.startsWith("restopos_")){ try{ localStorage.setItem(k,data.keys[k]); }catch(_){} } } }
+      else {
+        if(data.sales)LS.set("restopos_sales",data.sales); if(data.items)LS.set("restopos_items",data.items);
+        if(data.customers)LS.set("restopos_customers",data.customers); if(data.expenses)LS.set("restopos_expenses",data.expenses);
+        if(data.settings?.company)LS.set("restopos_company",data.settings.company);
+      }
+      alert("✅ Restored from this PC's backup! Reloading…");
+      setTimeout(()=>window.location.reload(),1000);
+    }catch(e){ alert("Restore failed: "+(e&&e.message)); }
+  }
   function downloadFullBackup(){
     const backup={
       version:APP_VERSION,timestamp:new Date().toISOString(),
@@ -14974,6 +15014,14 @@ function BackupManager({sales,items,lang="en"}){
     reader.onload=e=>{
       try{
         const data=JSON.parse(e.target.result);
+        // Daily auto-snapshot shape: a map of raw restopos_* keys. Restore verbatim.
+        if(data&&data.keys&&data.version==="restopos-local-backup-1"){
+          if(!confirm(`Restore snapshot from ${data.at?.slice(0,10)||"?"} (${data.itemCount??"?"} products)?\nThis will overwrite current data.`))return;
+          for(const k in data.keys){ if(k&&k.startsWith("restopos_")){ try{ localStorage.setItem(k,data.keys[k]); }catch(_){} } }
+          alert("✅ Backup restored successfully! Reloading app...");
+          setTimeout(()=>window.location.reload(),1000);
+          return;
+        }
         if(!data.version&&!data.sales&&!data.items)return alert("Invalid backup file");
         if(!confirm(`Restore backup from ${data.timestamp?.slice(0,10)}?\nThis will overwrite current data.`))return;
         if(data.sales)LS.set("restopos_sales",data.sales);
@@ -15031,6 +15079,24 @@ function BackupManager({sales,items,lang="en"}){
           <span style={{fontSize:12,color:C.textLight}}>Only RestoPOS v23 .json backup files</span>
         </div>
       </Card>
+      {isDesktop&&(
+        <Card style={{marginTop:16}}>
+          <div style={{fontSize:14,fontWeight:700,marginBottom:4}}>🖥️ Automatic backups on this PC</div>
+          <div style={{fontSize:12,color:C.textMid,marginBottom:14}}>Saved to this computer every day — works even with no internet. Newest {localBackups.length} kept.</div>
+          {localBackups.length===0?(
+            <div style={{fontSize:13,color:C.textLight}}>No local backups yet. The first one is written automatically a few seconds after the app starts.</div>
+          ):(
+            <div style={{display:"flex",flexDirection:"column",gap:8}}>
+              {localBackups.map(b=>(
+                <div key={b.name} style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:12,padding:"8px 12px",border:`1px solid ${C.border}`,borderRadius:8}}>
+                  <div><div style={{fontSize:13,fontWeight:600}}>{b.name}</div><div style={{fontSize:11,color:C.textLight}}>{fmtDateTime(b.modified)} · {(b.size/1024).toFixed(0)} KB</div></div>
+                  <Btn size="sm" variant="outline" onClick={()=>restoreLocalBackup(b.name)}>♻️ {_t("Restore")}</Btn>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+      )}
     </div>
   );
 }
@@ -18122,6 +18188,33 @@ export default function App(){
     return ()=>{clearTimeout(t);clearInterval(id);};
   },[]);
 
+  // ── Desktop: automatic daily local-disk backup ──────────────────────────────
+  // The renderer's data lives in localStorage, which a cache clear, reinstall or
+  // new Windows profile can wipe. Once a day we write a full snapshot of every
+  // restopos_* key to a file on the PC (kept by the desktop app, newest 30). This
+  // is the last line of defence: it survives a localStorage wipe AND works with no
+  // internet and no valid cloud subscription, so a client can always be restored
+  // from their own machine. Feature-detected — a no-op in a plain browser and on
+  // older desktop builds that predate the saveLocalBackup bridge.
+  useEffect(()=>{
+    const api=(typeof window!=="undefined")&&window.electronAPI;
+    if(!api||typeof api.saveLocalBackup!=="function")return;
+    const run=async()=>{
+      try{
+        const today=new Date().toISOString().slice(0,10);
+        if(LS.get("restopos_local_backup_day")===today)return; // at most once per calendar day
+        const keys={};
+        for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(k&&k.startsWith("restopos_")) keys[k]=localStorage.getItem(k); }
+        const snapshot={version:"restopos-local-backup-1",at:new Date().toISOString(),licenseKey:LS.get("restopos_license_v2")?.licenseKey||null,itemCount:(LS.get("restopos_items")||[]).length,keys};
+        const r=await api.saveLocalBackup({name:`restopos-backup-${today}.json`,data:JSON.stringify(snapshot)});
+        if(r&&r.success){ LS.set("restopos_local_backup_day",today); console.log("[Backup] Local disk backup written:",r.path); }
+      }catch(e){ console.warn("[Backup] local disk backup failed:",e&&e.message); }
+    };
+    const t=setTimeout(run,20000);                  // after boot/restore settles
+    const id=setInterval(run,6*60*60*1000);         // re-check every 6h (tills left running)
+    return ()=>{clearTimeout(t);clearInterval(id);};
+  },[]);
+
   // REAL-TIME KILL-SWITCH WATCHDOG
   //
   // Two different documents can switch a till off, and the admin panel writes
@@ -18469,6 +18562,9 @@ export default function App(){
     };
   },[trialSnapshot]);
   function setItems(v){_setItems(p=>{const n=typeof v==="function"?v(p):v;LS.set("restopos_items",n);const _lic_setItems=LS.get("restopos_license_v2")?.licenseKey;
+    // High-water mark: remember the largest product count this device has ever
+    // held, so a sudden collapse (wipe/glitch) can be detected and recovered.
+    try{ const hw=LS.get("restopos_items_hw")||{count:0}; if(n.length>(hw.count||0)) LS.set("restopos_items_hw",{count:n.length,at:new Date().toISOString()}); }catch(_){}
     if(catalogueSubOn()){
       // R1 cutover active: persist only CHANGED products to the subcollection and
       // delete removed ones (not the whole blob), and stop blob-syncing the catalogue.
@@ -18476,7 +18572,19 @@ export default function App(){
         const prevById=new Map((p||[]).map(x=>[String(x.id),x]));
         const nextIds=new Set();
         for(const it of n){ nextIds.add(String(it.id)); const old=prevById.get(String(it.id)); if(!old||JSON.stringify(old)!==JSON.stringify(it)) catalogueCloud.persist(it); }
-        for(const it of (p||[])) if(!nextIds.has(String(it.id))) catalogueCloud.remove(it.id);
+        // GUARD: never let a glitched/collapsed local list mass-delete the cloud
+        // catalogue. If a single change would remove more than half of a sizeable
+        // previous list, that is almost certainly a wipe (e.g. a bad restore set
+        // items to a handful), NOT a manual edit — so keep the additions but SKIP
+        // the deletes, leaving the authoritative cloud copy intact for Recover.
+        const removed=[]; for(const it of (p||[])) if(!nextIds.has(String(it.id))) removed.push(it.id);
+        const bulkWipe=(p&&p.length>=20)&&removed.length>Math.floor(p.length*0.5);
+        if(bulkWipe){
+          console.error(`[Catalogue] GUARD: refused to delete ${removed.length}/${p.length} products from the cloud in one step — looks like a reset, not an edit. Additions saved; use ☁️ Recover to restore the list. To intentionally clear many items, remove them in smaller batches.`);
+          try{ LS.set("restopos_items_guard",{at:new Date().toISOString(),prevCount:p.length,nextCount:n.length,blocked:removed.length}); }catch(_){}
+        } else {
+          for(const id of removed) catalogueCloud.remove(id);
+        }
       }catch(e){console.error("[Catalogue] subcollection write failed:",e.message);}
     } else if(_lic_setItems){ debouncedSync(_lic_setItems,"restopos_items",n); }
     if(n.length!==p.length)logActivity(n.length>p.length?"ITEM_ADDED":"ITEM_DELETED",{after:{itemCount:n.length}},currentUser?.role||"System");return n;});}
