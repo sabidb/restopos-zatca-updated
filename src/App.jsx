@@ -176,6 +176,29 @@ initCloudArchive({ db, doc, collection, setDoc, getDoc, getDocs, query, where, o
 initCatalogueCloud({ db, doc, setDoc, deleteDoc, collection, getDocs, writeBatch });
 // Per-licence (admin/server flag) OR synced account flag OR per-device override.
 function catalogueSubOn(){ return catalogueSubEnabled(); }
+// Make a freshly IMPORTED catalogue durable in the SAME session, instead of
+// waiting for the next boot's auto-migrate. A large import on a licence still in
+// blob mode would otherwise hit the 350 KB cap (sync.js refuses it) and never
+// reach the cloud, so closing the app before a reboot would lose it — the very
+// recovery path (re-import after data loss) most needs this. Only fires for a
+// sizeable list already past/near the cap; a small import syncs fine via the blob.
+// Additive backfill; flag flipped only after a clean push. Best-effort.
+async function safeguardImportedCatalogue(items){
+  try{
+    const lk=(LS.get("restopos_license_v2")||{}).licenseKey;
+    if(!lk) return;
+    const list=Array.isArray(items)?items:(LS.get("restopos_items")||[]);
+    if(catalogueSubOn()) return;                        // already per-item: setItems persisted it
+    if(typeof navigator!=="undefined" && navigator.onLine===false) return;
+    let bytes=0; try{ bytes=new TextEncoder().encode(JSON.stringify(list)).length; }catch(_){ bytes=0; }
+    if(!(bytes>=210000 || list.length>=1000)) return;   // small list is safe on the blob
+    setCatalogueLicense(lk);
+    const r=await backfillCatalogue(list);
+    if(r && r.written>0){ try{ setCatalogueSubEnabled(true); }catch(_){}
+      console.log(`[Catalogue] secured ${r.written} imported products into the subcollection (same-session, no reboot needed).`);
+    }
+  }catch(e){ console.warn("[Catalogue] post-import safeguard skipped:",e&&e.message); }
+}
 // Debounced per-key cloud backup engine (src/lib/sync.js). Inject the Firestore
 // handles the same way; must come after db exists, before any screen renders.
 initSync({ db, doc, setDoc, runTransaction });
@@ -9560,7 +9583,7 @@ function Create({items,setItems,promos,setPromos,lang="en",onRecoverCatalogue}){
     {showImport&&<ImportWizard
       items={items}
       categories={categories}
-      onApply={(newItems,updatedById)=>{setItems(prev=>[...prev.map(it=>updatedById.get(it.id)||it),...newItems]);}}
+      onApply={(newItems,updatedById)=>{const prev=LS.get("restopos_items")||[];const merged=[...prev.map(it=>updatedById.get(it.id)||it),...newItems];setItems(merged);safeguardImportedCatalogue(merged);}}
       onPersist={(k,d)=>{const lic=LS.get("restopos_license_v2")?.licenseKey;if(lic)debouncedSync(lic,k,d);}}
       onTemplate={downloadTemplate}
       onClose={()=>setShowImport(false)}
