@@ -18030,6 +18030,32 @@ export default function App(){
     localStorage.setItem("restopos_last_active_day",TODAY);
   },[]);
 
+  // LOCAL-FIRST RECOVERY — rebuild from the desktop file BEFORE any cloud work.
+  // Runs before the cloud restore effect below. If localStorage was wiped/collapsed
+  // but the always-current desktop snapshot still holds the data, restore from disk
+  // and reload — fully offline, no cloud needed. Desktop app only (feature-detected).
+  // Guards: only fires on a genuine collapse (live list below half the file's), and
+  // a once-per-session sentinel prevents any reload loop.
+  useEffect(()=>{
+    const api=(typeof window!=="undefined")&&window.electronAPI;
+    if(!api||typeof api.readCurrentSnapshot!=="function")return;
+    (async()=>{
+      try{
+        if(sessionStorage.getItem("restopos_local_restored"))return;
+        const r=await api.readCurrentSnapshot();
+        if(!r||!r.success||!r.data||!r.data.keys)return;
+        const snapItems=(()=>{try{return (JSON.parse(r.data.keys["restopos_items"]||"[]")||[]).length;}catch(_){return 0;}})();
+        const curItems=(()=>{try{return (JSON.parse(localStorage.getItem("restopos_items")||"[]")||[]).length;}catch(_){return 0;}})();
+        if(snapItems>0 && curItems<Math.max(1,Math.floor(snapItems*0.5))){
+          for(const k in r.data.keys){ if(k&&k.startsWith("restopos_")){ try{ localStorage.setItem(k,r.data.keys[k]); }catch(_){} } }
+          sessionStorage.setItem("restopos_local_restored","1");
+          console.log(`[LocalFirst] Restored ${snapItems} products from the desktop file (device had ${curItems}); reloading.`);
+          window.location.reload();
+        }
+      }catch(e){console.warn("[LocalFirst] restore failed:",e&&e.message);}
+    })();
+  },[]);
+
   // RESTORE DATA ON NEW DEVICE — runs once on mount
   useEffect(()=>{
     const savedLic=LS.get("restopos_license_v2");
@@ -18213,6 +18239,35 @@ export default function App(){
     const t=setTimeout(run,20000);                  // after boot/restore settles
     const id=setInterval(run,6*60*60*1000);         // re-check every 6h (tills left running)
     return ()=>{clearTimeout(t);clearInterval(id);};
+  },[]);
+
+  // ── Desktop: continuous local-first mirror (always-current copy on disk) ─────
+  // Keeps restopos-current.json on the PC in step with localStorage, so the local
+  // file is the authoritative, up-to-the-second copy that boot restores from. Writes
+  // whenever the data changes (checked every 12s via a cheap size signature) and
+  // always flushes when the window is hidden/closed, so nothing in-flight is lost.
+  // Desktop app only; a no-op in a plain browser and on older builds.
+  useEffect(()=>{
+    const api=(typeof window!=="undefined")&&window.electronAPI;
+    if(!api||typeof api.saveCurrentSnapshot!=="function")return;
+    let lastSig="";
+    const gather=()=>{ const keys={}; for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(k&&k.startsWith("restopos_")) keys[k]=localStorage.getItem(k); } return keys; };
+    const sigOf=(keys)=>{ let total=0,mix=0,n=0; for(const k in keys){ const v=keys[k]||""; total+=v.length; mix=(mix+v.length+k.length)>>>0; n++; } return n+":"+total+":"+mix; };
+    const write=async(force)=>{
+      try{
+        const keys=gather(); const sig=sigOf(keys);
+        if(!force && sig===lastSig) return;       // nothing changed since last write
+        lastSig=sig;
+        await api.saveCurrentSnapshot({version:"restopos-local-current-1",at:new Date().toISOString(),licenseKey:LS.get("restopos_license_v2")?.licenseKey||null,itemCount:(LS.get("restopos_items")||[]).length,keys});
+      }catch(e){ /* best-effort */ }
+    };
+    const first=setTimeout(()=>write(true),8000);       // first mirror once boot settles
+    const id=setInterval(()=>write(false),12000);       // then on change, checked every 12s
+    const onHide=()=>{ if(document.visibilityState==="hidden") write(true); };
+    const onBye=()=>write(true);
+    document.addEventListener("visibilitychange",onHide);
+    window.addEventListener("pagehide",onBye);
+    return ()=>{ clearTimeout(first); clearInterval(id); document.removeEventListener("visibilitychange",onHide); window.removeEventListener("pagehide",onBye); };
   },[]);
 
   // REAL-TIME KILL-SWITCH WATCHDOG
