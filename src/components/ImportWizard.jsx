@@ -16,6 +16,7 @@ import { C } from "../lib/theme.js";
 import { LS } from "../lib/storage.js";
 import { Modal, Btn, Sel, Badge } from "./ui.jsx";
 import { parseCSVRecords, toCSV } from "../lib/csv.js";
+import { parseBarcodeInput } from "../lib/barcode.js";
 import { parseXLSX } from "../lib/xlsx.js";
 import { IMPORT_FIELDS, norm, suggestMapping, applyMapping, mappingComplete, validateRows } from "../lib/importMap.js";
 import { classifyImport, mergeUpdate } from "../lib/importPlan.js";
@@ -104,7 +105,10 @@ export default function ImportWizard({ items = [], categories = [], onApply, onC
       for (const w of work.slice(i, i + CHUNK)) {
         const r = w.e.row;
         if (w.kind === "c") {
-          newItems.push({ id: Date.now() + Math.random(), itemId: r.itemId || "", name: r.name || "", nameAr: r.namear || r.nameAr || "", category: r.category || cat0, price: parseFloat(r.price) || 0, cost: parseFloat(r.cost || 0) || 0, stock: 0, active: true, barcode: r.barcode || "" });
+          const nmAr = (r.namear || r.nameAr || "").trim();
+          const nm = (r.name || "").trim() || nmAr; // name in either language is fine
+          const { primary, extra } = parseBarcodeInput(r.barcode || ""); // a cell may hold several codes
+          newItems.push({ id: Date.now() + Math.random(), itemId: r.itemId || "", name: nm, nameAr: nmAr, category: r.category || cat0, price: parseFloat(r.price) || 0, cost: parseFloat(r.cost || 0) || 0, stock: 0, active: true, barcode: primary, ...(extra.length ? { barcodes: extra } : {}) });
         } else {
           updatedById.set(w.e.existing.id, mergeUpdate(w.e.existing, r));
         }

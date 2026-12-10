@@ -73,3 +73,20 @@ test("norm collapses underscores/hyphens so item_id and item-id both match 'item
   assert.equal(norm("item_id"), "item id");
   assert.equal(norm("Item-ID"), "item id");
 });
+
+test("name requirement is satisfied by EITHER English name or Arabic nameAr", () => {
+  assert.equal(mappingComplete({ name: 0, price: 1 }), true);   // English only
+  assert.equal(mappingComplete({ nameAr: 0, price: 1 }), true); // Arabic only
+  assert.equal(mappingComplete({ price: 1 }), false);           // no name at all
+  assert.equal(mappingComplete({ name: 0, nameAr: 2, price: 1 }), true); // both
+});
+
+test("validateRows accepts a row with only an Arabic name", () => {
+  const { valid, errors } = validateRows([
+    { name: "", nameAr: "ماء", price: "2" },   // Arabic only → valid
+    { name: "", nameAr: "", price: "2" },        // no name → error
+  ]);
+  assert.equal(valid.length, 1);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].messages[0], /Missing name/);
+});

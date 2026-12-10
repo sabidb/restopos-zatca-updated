@@ -90,3 +90,41 @@ test("mergeUpdate carries itemId and a blank cell never erases an existing itemI
   assert.equal(merged2.itemId, "A-100"); // blank does not erase
   assert.equal(merged2.stock, 120);      // stock still untouched
 });
+
+test("with requireItemId, two DIFFERENT items sharing a barcode are both kept (dedup by itemId)", () => {
+  const rows = [
+    { itemId: "A", name: "Jawaher 625g", category: "x", price: "60", barcode: "6294001814153" },
+    { itemId: "B", name: "Jawaher 200g", category: "x", price: "26", barcode: "6294001814153" }, // same barcode, different item
+  ];
+  const plan = classifyImport(rows, [], { requireItemId: true });
+  assert.equal(plan.summary.create, 2);           // both kept
+  assert.equal(plan.summary.duplicateInFile, 0);
+});
+
+test("without requireItemId, a repeated barcode is still deduped in-file (unchanged)", () => {
+  const rows = [
+    { name: "A", category: "x", price: "1", barcode: "999" },
+    { name: "B", category: "x", price: "2", barcode: "999" },
+  ];
+  const plan = classifyImport(rows, []);
+  assert.equal(plan.summary.create, 1);
+  assert.equal(plan.summary.duplicateInFile, 1);
+});
+
+test("mergeUpdate parses a multi-code barcode cell into barcode + barcodes[]", () => {
+  const existing = { id: 1, name: "P", category: "x", price: 5, barcode: "111", active: true };
+  const merged = mergeUpdate(existing, { name: "P", price: "5", barcode: "111, 222, 333" });
+  assert.equal(merged.barcode, "111");
+  assert.deepEqual(merged.barcodes, ["222", "333"]);
+  // a blank barcode cell leaves codes untouched
+  const merged2 = mergeUpdate({ ...existing, barcodes: ["222"] }, { name: "P", price: "6", barcode: "" });
+  assert.equal(merged2.barcode, "111");
+  assert.deepEqual(merged2.barcodes, ["222"]);
+});
+
+test("mergeUpdate keeps a usable name when only Arabic is provided", () => {
+  const existing = { id: 1, name: "", nameAr: "", category: "x", price: 5, active: true };
+  const merged = mergeUpdate(existing, { nameAr: "ماء", price: "2" });
+  assert.equal(merged.nameAr, "ماء");
+  assert.equal(merged.name, "ماء"); // falls back so the POS always has a display name
+});

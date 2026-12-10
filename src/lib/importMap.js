@@ -60,9 +60,17 @@ export function applyMapping(dataRows = [], mapping = {}) {
   });
 }
 
-/** True when every required field has a column mapped. */
+/**
+ * True when every required field has a column mapped. The product name may be
+ * supplied in EITHER language: mapping the English `name` OR the Arabic
+ * `nameAr` column satisfies the name requirement (a catalogue of Arabic-only
+ * items needs no English column, and vice versa).
+ */
 export function mappingComplete(mapping = {}) {
-  return IMPORT_FIELDS.filter((f) => f.required).every((f) => mapping[f.key] != null && mapping[f.key] >= 0);
+  const mapped = (k) => mapping[k] != null && mapping[k] >= 0;
+  return IMPORT_FIELDS.filter((f) => f.required).every((f) =>
+    f.key === "name" ? (mapped("name") || mapped("nameAr")) : mapped(f.key)
+  );
 }
 
 /** Validate mapped rows. Returns { valid:[], errors:[{index,row,messages[]}] }. */
@@ -71,7 +79,9 @@ export function validateRows(rows = []) {
   const errors = [];
   rows.forEach((r, index) => {
     const messages = [];
-    if (!String(r.name ?? "").trim()) messages.push("Missing name");
+    const nm = String(r.name ?? "").trim();
+    const nmAr = String(r.nameAr ?? r.namear ?? "").trim();
+    if (!nm && !nmAr) messages.push("Missing name"); // a name in either language is enough
     const p = String(r.price ?? "").trim();
     if (!p) messages.push("Missing price");
     else if (Number.isNaN(parseFloat(p))) messages.push(`Invalid price "${p}"`);

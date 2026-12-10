@@ -12,7 +12,7 @@
 // apply step turns create/update entries into catalogue writes (never touching
 // stock — opening stock is a separate workflow).
 // ═══════════════════════════════════════════════════════════════════
-import { normCode, productBarcodes } from "./barcode.js";
+import { normCode, productBarcodes, parseBarcodeInput } from "./barcode.js";
 
 const nameKey = (name, category) =>
   `${String(name ?? "").trim().toLowerCase()}|${String(category ?? "").trim().toLowerCase()}`;
@@ -40,6 +40,7 @@ export function classifyImport(rows = [], existingItems = [], opts = {}) {
 
   const seenBarcode = new Set();
   const seenName = new Set();
+  const seenItemId = new Set();
   const create = [], update = [], skip = [];
 
   (rows || []).forEach((row, index) => {
@@ -52,11 +53,19 @@ export function classifyImport(rows = [], existingItems = [], opts = {}) {
     const bc = normCode(row.barcode);
     const nk = nameKey(row.name, row.category);
 
-    // 1) duplicate of an earlier row in this same file? Dedup by barcode when the
-    //    row has one, otherwise by name+category.
-    const dupInFile = bc ? seenBarcode.has(bc) : seenName.has(nk);
-    if (dupInFile) { skip.push({ row, index, reason: "duplicate-in-file" }); return; }
-    if (bc) seenBarcode.add(bc); else seenName.add(nk);
+    // 1) duplicate of an earlier row in this same file? When an Item ID column is
+    //    mapped, itemId is the identity, so dedup by it — two DIFFERENT products
+    //    that happen to share a barcode (a data error in the source) are both
+    //    kept. Otherwise fall back to barcode, then name+category.
+    if (requireItemId) {
+      const idk = normCode(row.itemId);
+      if (seenItemId.has(idk)) { skip.push({ row, index, reason: "duplicate-in-file" }); return; }
+      seenItemId.add(idk);
+    } else {
+      const dupInFile = bc ? seenBarcode.has(bc) : seenName.has(nk);
+      if (dupInFile) { skip.push({ row, index, reason: "duplicate-in-file" }); return; }
+      if (bc) seenBarcode.add(bc); else seenName.add(nk);
+    }
 
     // 2) matches a product already in the catalogue? Barcode wins; else name+category.
     const match = (bc ? byBarcode.get(bc) : null) || byName.get(nk) || null;
@@ -97,15 +106,24 @@ export function mergeUpdate(existing, row) {
     const s = String(v ?? "").trim();
     return s === "" ? fallback : s;
   };
-  return {
+  const nmAr = str(row.namear ?? row.nameAr, existing.nameAr);
+  const bcCell = String(row.barcode ?? "").trim();
+  const parsed = bcCell ? parseBarcodeInput(bcCell) : null; // a cell may hold several codes
+  const merged = {
     ...existing,
-    name: str(row.name, existing.name),
-    nameAr: str(row.namear ?? row.nameAr, existing.nameAr),
+    name: str(row.name, existing.name) || nmAr, // keep a usable name if only Arabic is given
+    nameAr: nmAr,
     category: str(row.category, existing.category),
     price: num(row.price, existing.price),
     cost: num(row.cost, existing.cost),
-    barcode: str(row.barcode, existing.barcode),
     itemId: str(row.itemId, existing.itemId),
-    // deliberately NOT touched: stock, id, active, barcodes
+    // deliberately NOT touched: stock, id, active
   };
+  // A provided barcode cell defines the item's codes; a blank cell changes neither.
+  if (parsed) {
+    merged.barcode = parsed.primary;
+    if (parsed.extra.length) merged.barcodes = parsed.extra;
+    else delete merged.barcodes;
+  }
+  return merged;
 }
