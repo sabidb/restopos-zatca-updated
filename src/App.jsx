@@ -23,7 +23,7 @@ import { TAX_CATEGORIES, TAX_CATEGORY_CODES, normTaxCategory, productVatRate, pr
 // Standard ⇒ cart/payment/invoice VAT and ZATCA XML are byte-identical to today.
 // Must be validated in ZATCA's simulation env before a tenant enables it.
 function taxCatsEnabled(){ try{ return bizFeature("taxCategories") && LS.get("restopos_tax_categories_enabled")===true; }catch(e){ return false; } }
-import { findByBarcode, findAllByBarcode, productBarcodes, parseBarcodeInput } from "./lib/barcode.js";
+import { findByBarcode, findAllByBarcode, findByScan, findAllByScan, productBarcodes, parseBarcodeInput } from "./lib/barcode.js";
 import { discountManual, discountPromo, totalAfterDiscount, cashChange, isCashShort, splitDiff, splitValid, paymentReady } from "./lib/checkout.js";
 import ImportWizard from "./components/ImportWizard.jsx";
 import { TODAY } from "./lib/date.js";
@@ -5798,8 +5798,8 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
   function scanToCart(code){
     const c=String(code||"").trim(); if(!c)return;
     if(priceCheck){handleBarcodeSearch(c);return;}
-    const bActive=findAllByBarcode(items,c).filter(i=>i.active!==false);
-    if(bActive.length>=1){addToCart(bActive[0]);if(bActive.length>1)showN(`⚠️ ${bActive.length} products share this barcode — added “${bActive[0].name}”`);return;}
+    const bActive=findAllByScan(items,c).filter(i=>i.active!==false);
+    if(bActive.length>=1){addToCart(bActive[0]);if(bActive.length>1)showN(`⚠️ ${bActive.length} products share this code — added “${bActive[0].name}”`);return;}
     handleBarcodeSearch(c); // name match / inactive warning / unknown → quick-create
   }
   // Keep the latest scanToCart in a ref so the document-level listener always runs
@@ -5870,12 +5870,12 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
     // friendly everywhere. On a hit, surface the full item card; on a miss, show
     // the code. Inactive products are never added; an ambiguous (shared) barcode
     // warns instead of silently guessing.
-    const bMatches=findAllByBarcode(items,c);
+    const bMatches=findAllByScan(items,c);
     const bActive=bMatches.filter(i=>i.active!==false);
     let item=null;
     if(bActive.length>=1){
       item=bActive[0];
-      if(bActive.length>1) showN(`⚠️ ${bActive.length} products share this barcode — using “${item.name}”. Fix in Products.`);
+      if(bActive.length>1) showN(`⚠️ ${bActive.length} products share this code — using “${item.name}”. Fix in Products.`);
     } else if(bMatches.length>0){
       // only inactive product(s) carry this barcode — do not sell it
       showN(`⛔ “${bMatches[0].name}” is inactive — not added.`);
@@ -6638,6 +6638,9 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
             {lineCatChip(item)}
           </div>
         </div>
+        <div style={{width:72,flexShrink:0,display:"flex",alignItems:"center",justifyContent:"center",padding:"0 4px",borderRight:`1px solid ${C.border}`}}>
+          <div aria-label={`Item ID ${item.itemId||"none"}`} style={{fontSize:11,fontFamily:"monospace",color:C.textLight,textAlign:"center",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",padding:"2px 6px",maxWidth:"100%"}}>{item.itemId||"—"}</div>
+        </div>
         <div style={{flex:1,minWidth:0,display:"flex",alignItems:"center",justifyContent:"center",padding:"0 4px",borderRight:`1px solid ${C.border}`}}>
           <div data-pknav="barcode" aria-label={`Barcode ${item.barcode||"none"}`} style={{fontSize:11,fontFamily:"monospace",color:C.textLight,textAlign:"center",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",padding:"2px 6px",maxWidth:"100%",...cellHL(1)}}>{item.barcode||"—"}</div>
         </div>
@@ -6708,6 +6711,7 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
         <div style={{display:"flex",alignItems:"stretch",minHeight:28,fontSize:10.5,fontWeight:800,letterSpacing:"0.04em",color:C.textMid,borderTop:`1px solid ${C.border}`,borderBottom:`2px solid #C9D6CE`,background:"#EDF2EF"}}>
           <span style={{width:24,flexShrink:0,display:"flex",alignItems:"center",justifyContent:"center",borderRight:`1px solid ${C.border}`}}>#</span>
           <span style={{flex:1.4,minWidth:0,display:"flex",alignItems:"center",padding:"0 8px",borderRight:`1px solid ${C.border}`}}>ITEM</span>
+          <span style={{width:72,flexShrink:0,display:"flex",alignItems:"center",justifyContent:"center",borderRight:`1px solid ${C.border}`}}>ID</span>
           <span style={{flex:1,minWidth:0,display:"flex",alignItems:"center",justifyContent:"center",borderRight:`1px solid ${C.border}`}}>BARCODE</span>
           <span style={{width:74,display:"flex",alignItems:"center",justifyContent:"flex-end",padding:"0 8px",borderRight:`1px solid ${C.border}`}}>PRICE</span>
           <span style={{width:92,display:"flex",alignItems:"center",justifyContent:"center",borderRight:`1px solid ${C.border}`}}>QTY</span>
@@ -7282,7 +7286,7 @@ function GlobalScanPopup({items,active}){
   },[active,items]);
   function show(codeRaw){
     const code=codeRaw.trim();
-    const item=findByBarcode(items,code)||items.find(i=>i.name?.toLowerCase()===code.toLowerCase());
+    const item=findByScan(items,code)||items.find(i=>i.name?.toLowerCase()===code.toLowerCase());
     setHit(item?{item,t:Date.now()}:{miss:code,t:Date.now()});
     if(timer.current)clearTimeout(timer.current);
     timer.current=setTimeout(()=>setHit(null),3000);
@@ -9362,7 +9366,7 @@ function Create({items,setItems,promos,setPromos,lang="en",onRecoverCatalogue}){
   function addCategory(){const trimmed=newCat.trim();if(!trimmed)return alert("Category name cannot be empty");if(categories.includes(trimmed))return alert("Category already exists");saveCategories([...categories,trimmed]);setNewCat("");}
   const [showImport,setShowImport]=useState(false);
   const [bulkTx,setBulkTx]=useState(null); // bulk-translate progress {running,done,total,filled,failed}
-  const blankItem={name:"",nameAr:"",category:categories[0],price:"",cost:"",stock:"",active:true,barcode:"",weighed:false,taxCategory:"S"};const [itemForm,setItemForm]=useState(blankItem);
+  const blankItem={itemId:"",name:"",nameAr:"",category:categories[0],price:"",cost:"",stock:"",active:true,barcode:"",weighed:false,taxCategory:"S"};const [itemForm,setItemForm]=useState(blankItem);
   const allowWeighing=bizFeature("weighing"); // show the per-kg option only for types that weigh goods
   const blankPromo={code:"",type:"%",value:"",minOrder:0,active:true};const [promoForm,setPromoForm]=useState(blankPromo);const barcodeRef=useRef();
   function openItemModal(it=null){setEditItem(it);setItemForm(it?{...it}:{...blankItem,category:categories[0]});setShowItemModal(true);setTranslating(false);setTranslateError("");}
@@ -9502,7 +9506,7 @@ function Create({items,setItems,promos,setPromos,lang="en",onRecoverCatalogue}){
           {translateError&&<div style={{fontSize:11,color:C.danger,marginTop:4}}>{translateError}</div>}
           {itemForm.nameAr&&!translating&&<div style={{fontSize:11,color:C.success,marginTop:4,fontFamily:"'Tajawal',sans-serif",direction:"rtl",textAlign:"right"}}>✓ {itemForm.nameAr}</div>}
         </div>
-        <Sel label="Category" value={itemForm.category} onChange={v=>setItemForm(f=>({...f,category:v}))} options={[...categories,...(categories.includes(OTHER_CAT)?[]:[OTHER_CAT])]}/><Inp label="Barcode" value={itemForm.barcode} onChange={v=>setItemForm(f=>({...f,barcode:v}))} placeholder="Scan or type barcode"/>
+        <Sel label="Category" value={itemForm.category} onChange={v=>setItemForm(f=>({...f,category:v}))} options={[...categories,...(categories.includes(OTHER_CAT)?[]:[OTHER_CAT])]}/><Inp label="Barcode" value={itemForm.barcode} onChange={v=>setItemForm(f=>({...f,barcode:v}))} placeholder="Scan or type barcode"/><Inp label="Item ID" value={itemForm.itemId||""} onChange={v=>setItemForm(f=>({...f,itemId:v}))} placeholder="Your item code (optional)"/>
         {taxCatsEnabled()&&<Sel label="VAT Tax Category" value={normTaxCategory(itemForm.taxCategory)} onChange={v=>setItemForm(f=>({...f,taxCategory:v,taxExemptionReasonCode:v==="S"?"":(reasonsForCategory(v)[0]?.code||""),taxExemptionReason:""}))} options={TAX_CATEGORY_CODES.map(code=>({value:code,label:TAX_CATEGORIES[code].label}))}/>}
         {taxCatsEnabled()&&categoryNeedsReason(itemForm.taxCategory)&&reasonsForCategory(itemForm.taxCategory).length>0&&<Sel label="ZATCA exemption reason" value={itemForm.taxExemptionReasonCode||reasonsForCategory(itemForm.taxCategory)[0].code} onChange={v=>setItemForm(f=>({...f,taxExemptionReasonCode:v}))} options={reasonsForCategory(itemForm.taxCategory).map(r=>({value:r.code,label:`${r.code} — ${r.text||"(free text)"}`}))}/>}
         {taxCatsEnabled()&&normTaxCategory(itemForm.taxCategory)==="O"&&<Inp label="Out-of-scope reason (free text)" value={itemForm.taxExemptionReason||""} onChange={v=>setItemForm(f=>({...f,taxExemptionReason:v}))} placeholder="Reason this supply is outside VAT scope"/>}
@@ -18030,6 +18034,32 @@ export default function App(){
     localStorage.setItem("restopos_last_active_day",TODAY);
   },[]);
 
+  // LOCAL-FIRST RECOVERY — rebuild from the desktop file BEFORE any cloud work.
+  // Runs before the cloud restore effect below. If localStorage was wiped/collapsed
+  // but the always-current desktop snapshot still holds the data, restore from disk
+  // and reload — fully offline, no cloud needed. Desktop app only (feature-detected).
+  // Guards: only fires on a genuine collapse (live list below half the file's), and
+  // a once-per-session sentinel prevents any reload loop.
+  useEffect(()=>{
+    const api=(typeof window!=="undefined")&&window.electronAPI;
+    if(!api||typeof api.readCurrentSnapshot!=="function")return;
+    (async()=>{
+      try{
+        if(sessionStorage.getItem("restopos_local_restored"))return;
+        const r=await api.readCurrentSnapshot();
+        if(!r||!r.success||!r.data||!r.data.keys)return;
+        const snapItems=(()=>{try{return (JSON.parse(r.data.keys["restopos_items"]||"[]")||[]).length;}catch(_){return 0;}})();
+        const curItems=(()=>{try{return (JSON.parse(localStorage.getItem("restopos_items")||"[]")||[]).length;}catch(_){return 0;}})();
+        if(snapItems>0 && curItems<Math.max(1,Math.floor(snapItems*0.5))){
+          for(const k in r.data.keys){ if(k&&k.startsWith("restopos_")){ try{ localStorage.setItem(k,r.data.keys[k]); }catch(_){} } }
+          sessionStorage.setItem("restopos_local_restored","1");
+          console.log(`[LocalFirst] Restored ${snapItems} products from the desktop file (device had ${curItems}); reloading.`);
+          window.location.reload();
+        }
+      }catch(e){console.warn("[LocalFirst] restore failed:",e&&e.message);}
+    })();
+  },[]);
+
   // RESTORE DATA ON NEW DEVICE — runs once on mount
   useEffect(()=>{
     const savedLic=LS.get("restopos_license_v2");
@@ -18213,6 +18243,35 @@ export default function App(){
     const t=setTimeout(run,20000);                  // after boot/restore settles
     const id=setInterval(run,6*60*60*1000);         // re-check every 6h (tills left running)
     return ()=>{clearTimeout(t);clearInterval(id);};
+  },[]);
+
+  // ── Desktop: continuous local-first mirror (always-current copy on disk) ─────
+  // Keeps restopos-current.json on the PC in step with localStorage, so the local
+  // file is the authoritative, up-to-the-second copy that boot restores from. Writes
+  // whenever the data changes (checked every 12s via a cheap size signature) and
+  // always flushes when the window is hidden/closed, so nothing in-flight is lost.
+  // Desktop app only; a no-op in a plain browser and on older builds.
+  useEffect(()=>{
+    const api=(typeof window!=="undefined")&&window.electronAPI;
+    if(!api||typeof api.saveCurrentSnapshot!=="function")return;
+    let lastSig="";
+    const gather=()=>{ const keys={}; for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(k&&k.startsWith("restopos_")) keys[k]=localStorage.getItem(k); } return keys; };
+    const sigOf=(keys)=>{ let total=0,mix=0,n=0; for(const k in keys){ const v=keys[k]||""; total+=v.length; mix=(mix+v.length+k.length)>>>0; n++; } return n+":"+total+":"+mix; };
+    const write=async(force)=>{
+      try{
+        const keys=gather(); const sig=sigOf(keys);
+        if(!force && sig===lastSig) return;       // nothing changed since last write
+        lastSig=sig;
+        await api.saveCurrentSnapshot({version:"restopos-local-current-1",at:new Date().toISOString(),licenseKey:LS.get("restopos_license_v2")?.licenseKey||null,itemCount:(LS.get("restopos_items")||[]).length,keys});
+      }catch(e){ /* best-effort */ }
+    };
+    const first=setTimeout(()=>write(true),8000);       // first mirror once boot settles
+    const id=setInterval(()=>write(false),12000);       // then on change, checked every 12s
+    const onHide=()=>{ if(document.visibilityState==="hidden") write(true); };
+    const onBye=()=>write(true);
+    document.addEventListener("visibilitychange",onHide);
+    window.addEventListener("pagehide",onBye);
+    return ()=>{ clearTimeout(first); clearInterval(id); document.removeEventListener("visibilitychange",onHide); window.removeEventListener("pagehide",onBye); };
   },[]);
 
   // REAL-TIME KILL-SWITCH WATCHDOG

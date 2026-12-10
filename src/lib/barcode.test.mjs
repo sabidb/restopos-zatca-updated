@@ -1,7 +1,7 @@
 // Golden tests for src/lib/barcode.js — run with: npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { normCode, productBarcodes, matchesBarcode, findByBarcode, findAllByBarcode, parseBarcodeInput } from "./barcode.js";
+import { normCode, productBarcodes, matchesBarcode, findByBarcode, findAllByBarcode, matchesItemId, findByScan, findAllByScan, parseBarcodeInput } from "./barcode.js";
 
 const items = [
   { id: 1, name: "Pepsi Can", barcode: "6281000", barcodes: ["12345678", "6281000"] },
@@ -59,4 +59,32 @@ test("parseBarcodeInput splits on comma/space/semicolon/newline, de-dupes, first
   assert.deepEqual(parseBarcodeInput("abc\nabc; def"), { primary: "abc", extra: ["def"] });
   assert.deepEqual(parseBarcodeInput("   "), { primary: "", extra: [] });
   assert.deepEqual(parseBarcodeInput("solo"), { primary: "solo", extra: [] });
+});
+
+const scanItems = [
+  { id: 1, name: "Pepsi Can", itemId: "A-100", barcode: "6281000" },
+  { id: 2, name: "Water 500ml", itemId: "A-200", barcode: "6299777" },
+  { id: 3, name: "Loose apples", itemId: "", barcode: "" }, // no id, no barcode
+  { id: 4, name: "Legacy item", barcode: "7000000" },       // itemId absent entirely
+];
+
+test("matchesItemId compares the itemId field, trimmed; blank/absent never match", () => {
+  assert.equal(matchesItemId(scanItems[0], "A-100"), true);
+  assert.equal(matchesItemId(scanItems[0], " A-100 "), true); // code is trimmed
+  assert.equal(matchesItemId(scanItems[0], "A-200"), false);
+  assert.equal(matchesItemId(scanItems[2], ""), false);       // blank itemId, blank code
+  assert.equal(matchesItemId(scanItems[3], ""), false);       // absent itemId
+});
+
+test("findByScan matches by barcode OR itemId", () => {
+  assert.equal(findByScan(scanItems, "6281000")?.id, 1); // by barcode
+  assert.equal(findByScan(scanItems, "A-200")?.id, 2);   // by itemId
+  assert.equal(findByScan(scanItems, "nope"), null);
+  assert.equal(findByScan(scanItems, ""), null);
+});
+
+test("findAllByScan returns every product matching the code by barcode or itemId", () => {
+  assert.deepEqual(findAllByScan(scanItems, "A-100").map((i) => i.id), [1]);
+  assert.deepEqual(findAllByScan(scanItems, "7000000").map((i) => i.id), [4]);
+  assert.deepEqual(findAllByScan(scanItems, "").map((i) => i.id), []);
 });

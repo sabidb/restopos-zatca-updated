@@ -16,6 +16,7 @@ import { C } from "../lib/theme.js";
 import { LS } from "../lib/storage.js";
 import { Modal, Btn, Sel, Badge } from "./ui.jsx";
 import { parseCSVRecords, toCSV } from "../lib/csv.js";
+import { parseBarcodeInput } from "../lib/barcode.js";
 import { parseXLSX } from "../lib/xlsx.js";
 import { IMPORT_FIELDS, norm, suggestMapping, applyMapping, mappingComplete, validateRows } from "../lib/importMap.js";
 import { classifyImport, mergeUpdate } from "../lib/importPlan.js";
@@ -57,7 +58,9 @@ export default function ImportWizard({ items = [], categories = [], onApply, onC
   const ready = headers.length > 0 && mappingComplete(mapping);
   const mapped = useMemo(() => (ready ? applyMapping(dataRows, mapping) : []), [ready, dataRows, mapping]);
   const { valid, errors } = useMemo(() => (ready ? validateRows(mapped) : { valid: [], errors: [] }), [ready, mapped]);
-  const plan = useMemo(() => (ready ? classifyImport(valid, items, { updateExisting }) : null), [ready, valid, items, updateExisting]);
+  // When an Item ID column is mapped, rows with a blank item_id are skipped.
+  const requireItemId = mapping.itemId != null && mapping.itemId >= 0;
+  const plan = useMemo(() => (ready ? classifyImport(valid, items, { updateExisting, requireItemId }) : null), [ready, valid, items, updateExisting, requireItemId]);
 
   async function handleFile(file) {
     setError(""); setResult(null); setRaw(null); setSheetIdx(0);
@@ -102,7 +105,10 @@ export default function ImportWizard({ items = [], categories = [], onApply, onC
       for (const w of work.slice(i, i + CHUNK)) {
         const r = w.e.row;
         if (w.kind === "c") {
-          newItems.push({ id: Date.now() + Math.random(), name: r.name || "", nameAr: r.namear || r.nameAr || "", category: r.category || cat0, price: parseFloat(r.price) || 0, cost: parseFloat(r.cost || 0) || 0, stock: 0, active: true, barcode: r.barcode || "" });
+          const nmAr = (r.namear || r.nameAr || "").trim();
+          const nm = (r.name || "").trim() || nmAr; // name in either language is fine
+          const { primary, extra } = parseBarcodeInput(r.barcode || ""); // a cell may hold several codes
+          newItems.push({ id: Date.now() + Math.random(), itemId: r.itemId || "", name: nm, nameAr: nmAr, category: r.category || cat0, price: parseFloat(r.price) || 0, cost: parseFloat(r.cost || 0) || 0, stock: 0, active: true, barcode: primary, ...(extra.length ? { barcodes: extra } : {}) });
         } else {
           updatedById.set(w.e.existing.id, mergeUpdate(w.e.existing, r));
         }
@@ -190,6 +196,7 @@ export default function ImportWizard({ items = [], categories = [], onApply, onC
                 {updateExisting && plan.summary.update > 0 && <Badge color={C.info} bg={C.infoLight}>{plan.summary.update} update</Badge>}
                 {!updateExisting && plan.summary.existingSkipped > 0 && <Badge color={C.textMid} bg={C.bg}>{plan.summary.existingSkipped} already exist · skipped</Badge>}
                 {plan.summary.duplicateInFile > 0 && <Badge color={C.warning} bg={C.warningLight}>{plan.summary.duplicateInFile} duplicate rows</Badge>}
+                {plan.summary.missingItemId > 0 && <Badge color={C.warning} bg={C.warningLight}>{plan.summary.missingItemId} skipped · blank Item ID</Badge>}
                 {errors.length > 0 && <Badge color={C.danger} bg={C.dangerLight}>{errors.length} invalid rows</Badge>}
               </div>
               {errors.length > 0 && (

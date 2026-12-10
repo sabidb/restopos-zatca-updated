@@ -1,7 +1,7 @@
 // Golden tests for src/lib/importMap.js — run with: npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { suggestMapping, applyMapping, mappingComplete, validateRows, IMPORT_FIELDS } from "./importMap.js";
+import { suggestMapping, applyMapping, mappingComplete, validateRows, IMPORT_FIELDS, norm } from "./importMap.js";
 
 test("suggestMapping auto-maps common headers (exact + fuzzy), no double-use", () => {
   const m = suggestMapping(["Product Name", "Selling Price", "Cost Price", "EAN", "Dept"]);
@@ -16,7 +16,7 @@ test("suggestMapping auto-maps common headers (exact + fuzzy), no double-use", (
 test("applyMapping builds product-field objects from raw rows", () => {
   const mapping = { name: 0, price: 1, barcode: 2, nameAr: -1, category: -1, cost: -1 };
   const rows = applyMapping([["Pepsi", "5", "6281000"], ["Water", "2", ""]], mapping);
-  assert.deepEqual(rows[0], { name: "Pepsi", nameAr: "", category: "", price: "5", cost: "", barcode: "6281000" });
+  assert.deepEqual(rows[0], { itemId: "", name: "Pepsi", nameAr: "", category: "", price: "5", cost: "", barcode: "6281000" });
   assert.equal(rows[1].name, "Water");
 });
 
@@ -43,4 +43,50 @@ test("validateRows flags missing name, missing/invalid price and invalid cost", 
 test("every required field exists in IMPORT_FIELDS", () => {
   const req = IMPORT_FIELDS.filter((f) => f.required).map((f) => f.key);
   assert.deepEqual(req, ["name", "price"]);
+});
+
+test("itemId maps from item_id / Item ID, and a plain 'Item' column stays the name", () => {
+  // item_id → itemId (norm collapses the underscore to a space → "item id")
+  const m1 = suggestMapping(["item_id", "Name", "Price"]);
+  assert.equal(m1.itemId, 0);
+  assert.equal(m1.name, 1);
+  assert.equal(m1.price, 2);
+  // A column literally called "Item" is the product name, not the Item ID —
+  // exact-match-first must stop the itemId field's contains test from stealing it.
+  const m2 = suggestMapping(["Item", "Price"]);
+  assert.equal(m2.name, 0);
+  assert.equal(m2.itemId, -1);
+  // "Item ID" + "Item" together: ID claims the exact one, name claims the plain one.
+  const m3 = suggestMapping(["Item", "Item ID", "Price"]);
+  assert.equal(m3.name, 0);
+  assert.equal(m3.itemId, 1);
+  assert.equal(m3.price, 2);
+});
+
+test("applyMapping reads the itemId column", () => {
+  const rows = applyMapping([["A-100", "Pepsi", "5"], ["", "Water", "2"]], { itemId: 0, name: 1, price: 2 });
+  assert.equal(rows[0].itemId, "A-100");
+  assert.equal(rows[1].itemId, ""); // blank cell → blank itemId
+});
+
+test("norm collapses underscores/hyphens so item_id and item-id both match 'item id'", () => {
+  assert.equal(norm("item_id"), "item id");
+  assert.equal(norm("Item-ID"), "item id");
+});
+
+test("name requirement is satisfied by EITHER English name or Arabic nameAr", () => {
+  assert.equal(mappingComplete({ name: 0, price: 1 }), true);   // English only
+  assert.equal(mappingComplete({ nameAr: 0, price: 1 }), true); // Arabic only
+  assert.equal(mappingComplete({ price: 1 }), false);           // no name at all
+  assert.equal(mappingComplete({ name: 0, nameAr: 2, price: 1 }), true); // both
+});
+
+test("validateRows accepts a row with only an Arabic name", () => {
+  const { valid, errors } = validateRows([
+    { name: "", nameAr: "ماء", price: "2" },   // Arabic only → valid
+    { name: "", nameAr: "", price: "2" },        // no name → error
+  ]);
+  assert.equal(valid.length, 1);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].messages[0], /Missing name/);
 });
