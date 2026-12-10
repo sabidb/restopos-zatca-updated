@@ -1294,6 +1294,24 @@ async function restoreFromFirestore(licenseKey){
         if(changed){ localStorage.setItem(key, JSON.stringify(value)); restored++; }
       }catch(e){ console.warn("[Restore] Error on",key,e&&e.message); }
     });
+    // Also pull the large product catalogue from its subcollection. Products for
+    // a sizeable shop live in client_data/{lk}/catalogue, NOT the restored blob
+    // (the blob only carries a stale, pre-cutover item list, because sync.js
+    // refuses to blob-sync a catalogue over 350 KB). Without this, every restore
+    // path — new device, manual Sync, the Settings → Backup "restore", the cloud
+    // backup card — would bring back only a handful of items. Apply it only when
+    // the cloud has MORE than we hold locally, so a healthy device is never shrunk.
+    try{
+      setCatalogueLicense(licenseKey);
+      const cloudItems=await loadCatalogueCloud();
+      let localLen=0; try{ localLen=(JSON.parse(localStorage.getItem("restopos_items")||"[]")||[]).length; }catch(_){}
+      if(cloudItems&&cloudItems.length>localLen){
+        localStorage.setItem("restopos_items",JSON.stringify(cloudItems));
+        try{ localStorage.setItem(CATALOGUE_FLAG_KEY,"true"); }catch(_){}
+        restored++;
+        console.log(`[Catalogue] Restored ${cloudItems.length} products from the cloud subcollection`);
+      }
+    }catch(e){ console.warn("[Restore] catalogue subcollection pull failed:",e&&e.message); }
     console.log(`[Sync] Restored ${restored} keys from Firestore`);
     return restored>0;
   }catch(e){
@@ -9336,7 +9354,7 @@ function CategoryManager({categories,saveCategories,items,setItems}){
 // ═══════════════════════════════════════════════════════════════════
 // CREATE — Menu Management
 // ═══════════════════════════════════════════════════════════════════
-function Create({items,setItems,promos,setPromos,lang="en"}){
+function Create({items,setItems,promos,setPromos,lang="en",onRecoverCatalogue}){
   const _t=s=>t(s,lang);
   const [tab,setTab]=useState("items");const [showItemModal,setShowItemModal]=useState(false);const [editItem,setEditItem]=useState(null);const [showBarcodeModal,setShowBarcodeModal]=useState(false);const [barcodeItem,setBarcodeItem]=useState(null);const [barcodeInput,setBarcodeInput]=useState("");const [showPromoModal,setShowPromoModal]=useState(false);const [editPromo,setEditPromo]=useState(null);
   const [categories,setCategories]=useState(()=>LS.get("restopos_categories")||SEED_CATEGORIES);const [newCat,setNewCat]=useState("");
@@ -9553,7 +9571,7 @@ function Create({items,setItems,promos,setPromos,lang="en"}){
         </div>}
     </Modal>}
     <div style={{display:"flex",gap:8,marginBottom:20}}>{[[`items`,`🍔 ${_t("Items")}`],[`categories`,`📂 ${_t("Categories")}`],[`promos`,`🏷️ ${_t("Promo Codes")}`]].map(([id,label])=><button key={id} onClick={()=>setTab(id)} style={{padding:"8px 16px",borderRadius:8,border:`1.5px solid ${tab===id?C.primary:C.border}`,background:tab===id?C.primaryLight:"#fff",color:tab===id?C.primary:C.textMid,fontFamily:"inherit",fontSize:13,fontWeight:600,cursor:"pointer"}}>{label}</button>)}</div>
-    {tab==="items"&&<Card><div style={{display:"flex",justifyContent:"space-between",marginBottom:16,gap:8,flexWrap:"wrap"}}><div style={{fontSize:15,fontWeight:700}}>{_t("Menu Items")} ({filteredItems.length}{filteredItems.length!==items.length?`/${items.length}`:""})</div><div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>{bulkTx&&(bulkTx.running?<span style={{fontSize:11,color:C.textMid,fontWeight:600}}>🌐 {bulkTx.done}/{bulkTx.total}…</span>:<span style={{fontSize:11,color:C.success,fontWeight:600}}>✓ {bulkTx.filled} filled{bulkTx.failed?` · ${bulkTx.failed} failed`:""}</span>)}<Btn size="sm" variant="outline" onClick={runBulkTranslate} disabled={!!(bulkTx&&bulkTx.running)} title="Fill missing English/Arabic names automatically">🌐 {_t("Translate")}</Btn><Btn size="sm" variant="outline" onClick={()=>setShowImport(true)}>📥 {_t("Import")}</Btn>{dupRemovable>0&&<Btn size="sm" variant="outline" onClick={()=>setShowDupes(true)} title={_t("Find and remove duplicate products (same name, barcode & price)")}>🧹 {_t("Duplicates")} ({dupRemovable})</Btn>}<Btn size="sm" onClick={()=>openItemModal()}>+ {_t("New")}</Btn></div></div>
+    {tab==="items"&&<Card><div style={{display:"flex",justifyContent:"space-between",marginBottom:16,gap:8,flexWrap:"wrap"}}><div style={{fontSize:15,fontWeight:700}}>{_t("Menu Items")} ({filteredItems.length}{filteredItems.length!==items.length?`/${items.length}`:""})</div><div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>{bulkTx&&(bulkTx.running?<span style={{fontSize:11,color:C.textMid,fontWeight:600}}>🌐 {bulkTx.done}/{bulkTx.total}…</span>:<span style={{fontSize:11,color:C.success,fontWeight:600}}>✓ {bulkTx.filled} filled{bulkTx.failed?` · ${bulkTx.failed} failed`:""}</span>)}<Btn size="sm" variant="outline" onClick={runBulkTranslate} disabled={!!(bulkTx&&bulkTx.running)} title="Fill missing English/Arabic names automatically">🌐 {_t("Translate")}</Btn><Btn size="sm" variant="outline" onClick={()=>setShowImport(true)}>📥 {_t("Import")}</Btn>{onRecoverCatalogue&&<Btn size="sm" variant="outline" onClick={onRecoverCatalogue} title={_t("Missing products? Reload the full catalogue from the cloud.")}>☁️ {_t("Recover")}</Btn>}{dupRemovable>0&&<Btn size="sm" variant="outline" onClick={()=>setShowDupes(true)} title={_t("Find and remove duplicate products (same name, barcode & price)")}>🧹 {_t("Duplicates")} ({dupRemovable})</Btn>}<Btn size="sm" onClick={()=>openItemModal()}>+ {_t("New")}</Btn></div></div>
       <div style={{display:"flex",gap:8,marginBottom:14,flexWrap:"wrap"}}>
         <div style={{flex:1,minWidth:180,position:"relative"}}>
           <span style={{position:"absolute",left:12,top:"50%",transform:"translateY(-50%)",fontSize:14,color:C.textLight}}>🔍</span>
@@ -14927,6 +14945,28 @@ function CloudSyncStatus(){
 function BackupManager({sales,items,lang="en"}){
   const _t=s=>t(s,lang);
   const [lastBackup,setLastBackup]=useState(()=>LS.get("restopos_last_backup")||null);
+  // Desktop app keeps automatic daily snapshots on the PC (see main.js). List them
+  // here so an owner can roll back without hunting for a file. No-op in a browser.
+  const isDesktop=(typeof window!=="undefined")&&window.electronAPI&&typeof window.electronAPI.listLocalBackups==="function";
+  const [localBackups,setLocalBackups]=useState([]);
+  useEffect(()=>{ if(!isDesktop)return; window.electronAPI.listLocalBackups().then(r=>{ if(r&&r.success)setLocalBackups(r.data||[]); }).catch(()=>{}); },[isDesktop]);
+  async function restoreLocalBackup(name){
+    try{
+      const r=await window.electronAPI.readLocalBackup(name);
+      if(!r||!r.success){ alert("Could not read that backup: "+((r&&r.error)||"unknown")); return; }
+      const data=r.data;
+      const count=(data&&data.itemCount!=null)?data.itemCount:"?";
+      if(!confirm(`Restore from ${name}?\nThis snapshot holds ${count} product(s) and will OVERWRITE the current data on this device.`))return;
+      if(data&&data.keys){ for(const k in data.keys){ if(k&&k.startsWith("restopos_")){ try{ localStorage.setItem(k,data.keys[k]); }catch(_){} } } }
+      else {
+        if(data.sales)LS.set("restopos_sales",data.sales); if(data.items)LS.set("restopos_items",data.items);
+        if(data.customers)LS.set("restopos_customers",data.customers); if(data.expenses)LS.set("restopos_expenses",data.expenses);
+        if(data.settings?.company)LS.set("restopos_company",data.settings.company);
+      }
+      alert("✅ Restored from this PC's backup! Reloading…");
+      setTimeout(()=>window.location.reload(),1000);
+    }catch(e){ alert("Restore failed: "+(e&&e.message)); }
+  }
   function downloadFullBackup(){
     const backup={
       version:APP_VERSION,timestamp:new Date().toISOString(),
@@ -14974,6 +15014,14 @@ function BackupManager({sales,items,lang="en"}){
     reader.onload=e=>{
       try{
         const data=JSON.parse(e.target.result);
+        // Daily auto-snapshot shape: a map of raw restopos_* keys. Restore verbatim.
+        if(data&&data.keys&&data.version==="restopos-local-backup-1"){
+          if(!confirm(`Restore snapshot from ${data.at?.slice(0,10)||"?"} (${data.itemCount??"?"} products)?\nThis will overwrite current data.`))return;
+          for(const k in data.keys){ if(k&&k.startsWith("restopos_")){ try{ localStorage.setItem(k,data.keys[k]); }catch(_){} } }
+          alert("✅ Backup restored successfully! Reloading app...");
+          setTimeout(()=>window.location.reload(),1000);
+          return;
+        }
         if(!data.version&&!data.sales&&!data.items)return alert("Invalid backup file");
         if(!confirm(`Restore backup from ${data.timestamp?.slice(0,10)}?\nThis will overwrite current data.`))return;
         if(data.sales)LS.set("restopos_sales",data.sales);
@@ -15031,6 +15079,24 @@ function BackupManager({sales,items,lang="en"}){
           <span style={{fontSize:12,color:C.textLight}}>Only RestoPOS v23 .json backup files</span>
         </div>
       </Card>
+      {isDesktop&&(
+        <Card style={{marginTop:16}}>
+          <div style={{fontSize:14,fontWeight:700,marginBottom:4}}>🖥️ Automatic backups on this PC</div>
+          <div style={{fontSize:12,color:C.textMid,marginBottom:14}}>Saved to this computer every day — works even with no internet. Newest {localBackups.length} kept.</div>
+          {localBackups.length===0?(
+            <div style={{fontSize:13,color:C.textLight}}>No local backups yet. The first one is written automatically a few seconds after the app starts.</div>
+          ):(
+            <div style={{display:"flex",flexDirection:"column",gap:8}}>
+              {localBackups.map(b=>(
+                <div key={b.name} style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:12,padding:"8px 12px",border:`1px solid ${C.border}`,borderRadius:8}}>
+                  <div><div style={{fontSize:13,fontWeight:600}}>{b.name}</div><div style={{fontSize:11,color:C.textLight}}>{fmtDateTime(b.modified)} · {(b.size/1024).toFixed(0)} KB</div></div>
+                  <Btn size="sm" variant="outline" onClick={()=>restoreLocalBackup(b.name)}>♻️ {_t("Restore")}</Btn>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+      )}
     </div>
   );
 }
@@ -18002,6 +18068,15 @@ export default function App(){
           // restopos_client_creds is restored by restoreFromFirestore via SYNC_KEYS
           console.log("[Sync] Data restored from cloud on new device!");
         }
+        // Pull the large catalogue subcollection too. The restored blob only
+        // carries the pre-cutover item list (sync.js refuses to blob-sync a
+        // catalogue over 350 KB), so without this the full catalogue stays
+        // stranded in client_data/{lk}/catalogue on a freshly-restored device —
+        // this is the "7000 products came back as 5" bug.
+        try{
+          const r=await hydrateCatalogueFromCloud();
+          if(r.changed) console.log("[Catalogue] Hydrated",r.cloud,"products from cloud subcollection after restore");
+        }catch(e){console.warn("[Catalogue] hydrate-after-restore failed:",e.message);}
       });
     }else{
       // Existing device — sync current data to cloud in background
@@ -18038,14 +18113,17 @@ export default function App(){
     // Operator cutover hook: run `await window.__restoposCatalogueBackfill()` in the
     // console to copy this device's catalogue into the subcollection (idempotent).
     try{ if(typeof window!=="undefined"){ window.__restoposCatalogueBackfill=async()=>{ setCatalogueLicense(savedLic.licenseKey); const r=await backfillCatalogue(LS.get("restopos_items")||[]); console.log("[Catalogue] backfill result:",r); return r; }; } }catch(e){}
-    if(catalogueSubOn()){
-      setTimeout(async()=>{
-        try{
-          const cloudItems=await loadCatalogueCloud();
-          if(cloudItems.length){ LS.set("restopos_items",cloudItems); _setItems(cloudItems); }
-        }catch(e){console.warn("[Catalogue] hydrate failed:",e.message);}
-      },9800);
-    }
+    // Hydrate the catalogue subcollection on EVERY boot (self-guarding). This
+    // used to run only `if(catalogueSubOn())`, but that flag is read synchronously
+    // at mount — BEFORE restoreFromFirestore() has restored it on a freshly
+    // cleared/reinstalled device — so the check was false and the full catalogue
+    // was never pulled, leaving the till stuck on the stale 5-item blob.
+    // hydrateCatalogueFromCloud() re-checks the (now-restored) flag and also
+    // recovers whenever the cloud simply holds more products than this device.
+    // It never shrinks the local list, so a healthy till is unaffected.
+    setTimeout(()=>{
+      hydrateCatalogueFromCloud().catch(e=>console.warn("[Catalogue] boot hydrate failed:",e.message));
+    },9800);
     setTimeout(async()=>{
       try{
         const localDocs=loadPurchaseInvoices(), localPOs=loadPurchaseOrders();
@@ -18107,6 +18185,33 @@ export default function App(){
     }
     const t=setTimeout(autoCatalogueSync,15000);             // once, after restore/boot settles
     const id=setInterval(autoCatalogueSync,3*60*1000);       // then every 3 minutes
+    return ()=>{clearTimeout(t);clearInterval(id);};
+  },[]);
+
+  // ── Desktop: automatic daily local-disk backup ──────────────────────────────
+  // The renderer's data lives in localStorage, which a cache clear, reinstall or
+  // new Windows profile can wipe. Once a day we write a full snapshot of every
+  // restopos_* key to a file on the PC (kept by the desktop app, newest 30). This
+  // is the last line of defence: it survives a localStorage wipe AND works with no
+  // internet and no valid cloud subscription, so a client can always be restored
+  // from their own machine. Feature-detected — a no-op in a plain browser and on
+  // older desktop builds that predate the saveLocalBackup bridge.
+  useEffect(()=>{
+    const api=(typeof window!=="undefined")&&window.electronAPI;
+    if(!api||typeof api.saveLocalBackup!=="function")return;
+    const run=async()=>{
+      try{
+        const today=new Date().toISOString().slice(0,10);
+        if(LS.get("restopos_local_backup_day")===today)return; // at most once per calendar day
+        const keys={};
+        for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(k&&k.startsWith("restopos_")) keys[k]=localStorage.getItem(k); }
+        const snapshot={version:"restopos-local-backup-1",at:new Date().toISOString(),licenseKey:LS.get("restopos_license_v2")?.licenseKey||null,itemCount:(LS.get("restopos_items")||[]).length,keys};
+        const r=await api.saveLocalBackup({name:`restopos-backup-${today}.json`,data:JSON.stringify(snapshot)});
+        if(r&&r.success){ LS.set("restopos_local_backup_day",today); console.log("[Backup] Local disk backup written:",r.path); }
+      }catch(e){ console.warn("[Backup] local disk backup failed:",e&&e.message); }
+    };
+    const t=setTimeout(run,20000);                  // after boot/restore settles
+    const id=setInterval(run,6*60*60*1000);         // re-check every 6h (tills left running)
     return ()=>{clearTimeout(t);clearInterval(id);};
   },[]);
 
@@ -18456,8 +18561,32 @@ export default function App(){
       window.removeEventListener("pagehide",onHide);
     };
   },[trialSnapshot]);
-  function setItems(v){_setItems(p=>{const n=typeof v==="function"?v(p):v;LS.set("restopos_items",n);const _lic_setItems=LS.get("restopos_license_v2")?.licenseKey;
-    if(catalogueSubOn()){
+  function setItems(v){_setItems(p=>{const n=typeof v==="function"?v(p):v;const _lic_setItems=LS.get("restopos_license_v2")?.licenseKey;
+    const catOn=catalogueSubOn();
+    // GUARD (confirm): a single change that removes more than half of a sizeable
+    // list is almost certainly a wipe/glitch, not a manual edit. Ask once before
+    // it propagates to the cloud. Cancel = keep everything (abort the change);
+    // nothing is written locally or in the cloud, so the catalogue is safe either
+    // way. With no window.confirm available (non-browser), default to proceeding.
+    if(catOn){
+      const nextIds0=new Set(n.map(it=>String(it.id)));
+      let removedCount=0; for(const it of (p||[])) if(!nextIds0.has(String(it.id))) removedCount++;
+      const bulkWipe=(p&&p.length>=20)&&removedCount>Math.floor(p.length*0.5);
+      if(bulkWipe){
+        const ok=(typeof window!=="undefined"&&typeof window.confirm==="function")
+          ? window.confirm(`⚠️ This removes ${removedCount} of ${p.length} products (the list drops from ${p.length} to ${n.length}).\n\nThat looks like a mass delete or a glitch. Delete them from the cloud too?\n\nOK = delete them · Cancel = keep everything`)
+          : true;
+        if(!ok){
+          try{ LS.set("restopos_items_guard",{at:new Date().toISOString(),prevCount:p.length,nextCount:n.length,declined:removedCount}); }catch(_){}
+          return p; // aborted — nothing changes locally or in the cloud
+        }
+      }
+    }
+    LS.set("restopos_items",n);
+    // High-water mark: remember the largest product count this device has ever
+    // held, so a sudden collapse (wipe/glitch) can be detected and recovered.
+    try{ const hw=LS.get("restopos_items_hw")||{count:0}; if(n.length>(hw.count||0)) LS.set("restopos_items_hw",{count:n.length,at:new Date().toISOString()}); }catch(_){}
+    if(catOn){
       // R1 cutover active: persist only CHANGED products to the subcollection and
       // delete removed ones (not the whole blob), and stop blob-syncing the catalogue.
       try{
@@ -18529,6 +18658,45 @@ export default function App(){
   // Throttle the auto-sync that runs when a report screen opens, so navigating
   // between report tabs doesn't fire a cloud round-trip every time.
   const _reportSyncAtRef=useRef(0);
+  // ── Catalogue subcollection hydrate / recovery ─────────────────────────────
+  // A large catalogue (supermarket-sized) lives in client_data/{lk}/catalogue —
+  // one document per product — NOT in the 350 KB client_data blob. A freshly
+  // restored device only gets the blob (a stale, pre-cutover item list), so the
+  // full catalogue must be pulled from the subcollection. This runs after every
+  // restore/sync and backs the in-app "Recover" button. It NEVER shrinks the
+  // local list: it applies the cloud copy only when the cloud holds at least as
+  // many products (strictly more on the automatic path), so a normal device with
+  // recent local edits is never clobbered.
+  async function hydrateCatalogueFromCloud({force=false}={}){
+    const lk=license?.licenseKey||LS.get("restopos_license_v2")?.licenseKey;
+    if(!lk) return {ok:false,reason:"no-license"};
+    setCatalogueLicense(lk);
+    let cloudItems=[];
+    try{ cloudItems=await loadCatalogueCloud(); }
+    catch(e){ return {ok:false,reason:"load-failed",error:e&&e.message}; }
+    const localLen=(LS.get("restopos_items")||[]).length;
+    const cloudLen=cloudItems.length;
+    const apply=force ? (cloudLen>0 && cloudLen>=localLen) : (cloudLen>localLen);
+    if(apply){
+      LS.set("restopos_items",cloudItems);
+      _setItems(cloudItems);
+      // Persist the mode locally so later boots hydrate without hitting the race.
+      if(!catalogueSubOn()){ try{ setCatalogueSubEnabled(true); }catch(e){} }
+      return {ok:true,changed:cloudLen!==localLen,cloud:cloudLen,local:localLen};
+    }
+    return {ok:true,changed:false,cloud:cloudLen,local:localLen};
+  }
+  // User-facing recovery action (wired to the "Recover" button on Menu Items).
+  async function recoverCatalogueUI(){
+    const lk=license?.licenseKey||LS.get("restopos_license_v2")?.licenseKey;
+    if(!lk){ alert("No licence on this device yet."); return; }
+    if(!isOnline){ alert("You're offline. Connect to the internet and try again."); return; }
+    const before=(LS.get("restopos_items")||[]).length;
+    const r=await hydrateCatalogueFromCloud({force:true});
+    if(!r.ok){ alert("Could not reach the cloud catalogue. Check your connection and try again."); return; }
+    if(r.changed){ alert(`Recovered ${r.cloud} products from the cloud (this device was showing ${before}). Reloading…`); setTimeout(()=>window.location.reload(),500); }
+    else { alert(`The cloud catalogue has ${r.cloud} product(s) — nothing more to restore (this device already shows ${before}).`); }
+  }
   async function doManualSync(){
     if(syncState.busy)return;
     const lk=license?.licenseKey||LS.get("restopos_license_v2")?.licenseKey;
@@ -18540,6 +18708,10 @@ export default function App(){
       //    the cloud so this device gains the other tills' records without losing
       //    its own. restoreFromFirestore writes the merged result into localStorage.
       const restored=await restoreFromFirestore(lk);
+      // Also pull the large catalogue subcollection — products live there, not in
+      // the 350 KB blob — so Sync doubles as catalogue recovery for a device that
+      // came up showing a stale, shrunken item list.
+      let catChanged=false; try{ const cr=await hydrateCatalogueFromCloud(); catChanged=!!cr.changed; }catch(e){}
       // 2) PUSH the merged local state back up, so the cloud now holds the union
       //    too and the OTHER devices pull everything on their next sync.
       for(const k of SYNC_KEYS){
@@ -18549,9 +18721,9 @@ export default function App(){
       }
       const now=new Date().toISOString();
       try{ localStorage.setItem("restopos_last_sync",JSON.stringify(now)); }catch(e){}
-      setSyncState({busy:false,at:now,msg:restored?"Synced · new data pulled":"Synced ✓"});
+      setSyncState({busy:false,at:now,msg:(restored||catChanged)?"Synced · new data pulled":"Synced ✓"});
       // If the pull actually changed local data, reload so every screen shows it.
-      if(restored){ setTimeout(()=>window.location.reload(),700); }
+      if(restored||catChanged){ setTimeout(()=>window.location.reload(),700); }
       else { setTimeout(()=>setSyncState(s=>({...s,msg:""})),2500); }
     }catch(e){
       setSyncState(s=>({...s,busy:false,msg:"Sync failed — check connection"}));
@@ -18945,7 +19117,7 @@ export default function App(){
         {screen==="dashboard"&&<Dashboard sales={allSales} items={items} license={license} lang={lang}/>}
         {screen==="pos"&&<POS items={items} setItems={setItems} sales={sales} setSales={setSales} tables={tables} setTables={setTables} promos={promos} license={license} lang={lang} currentUser={currentUser}/>}
         {screen==="settings"&&<Settings company={company} setCompany={setCompany} tables={tables} setTables={setTables} license={license} onClearLicense={handleClearLicense} onSwitchAccount={handleSwitchAccount} pins={pins} setPins={setPins} invoiceFormat={invoiceFormat} setInvoiceFormat={setInvoiceFormat} lang={lang} onLangChange={handleLangChange} sales={allSales} items={items}/>}
-        {screen==="create"&&<Create items={items} setItems={setItems} promos={promos} setPromos={setPromos} lang={lang}/>}
+        {screen==="create"&&<Create items={items} setItems={setItems} promos={promos} setPromos={setPromos} lang={lang} onRecoverCatalogue={recoverCatalogueUI}/>}
         {screen==="transactions"&&<Transactions sales={allSales} setSales={setSales} license={license} lang={lang} autoSyncStatus={autoSyncStatus} archiveIndex={archiveIndex} fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} cloudError={cloudError}/>}
         {/* P&L moved to Financials tab */}
         {screen==="financials"&&<FinancialReports sales={allSales} items={items} license={license} lang={lang} archiveIndex={archiveIndex} fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} cloudError={cloudError}/>}
