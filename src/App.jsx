@@ -18561,30 +18561,39 @@ export default function App(){
       window.removeEventListener("pagehide",onHide);
     };
   },[trialSnapshot]);
-  function setItems(v){_setItems(p=>{const n=typeof v==="function"?v(p):v;LS.set("restopos_items",n);const _lic_setItems=LS.get("restopos_license_v2")?.licenseKey;
+  function setItems(v){_setItems(p=>{const n=typeof v==="function"?v(p):v;const _lic_setItems=LS.get("restopos_license_v2")?.licenseKey;
+    const catOn=catalogueSubOn();
+    // GUARD (confirm): a single change that removes more than half of a sizeable
+    // list is almost certainly a wipe/glitch, not a manual edit. Ask once before
+    // it propagates to the cloud. Cancel = keep everything (abort the change);
+    // nothing is written locally or in the cloud, so the catalogue is safe either
+    // way. With no window.confirm available (non-browser), default to proceeding.
+    if(catOn){
+      const nextIds0=new Set(n.map(it=>String(it.id)));
+      let removedCount=0; for(const it of (p||[])) if(!nextIds0.has(String(it.id))) removedCount++;
+      const bulkWipe=(p&&p.length>=20)&&removedCount>Math.floor(p.length*0.5);
+      if(bulkWipe){
+        const ok=(typeof window!=="undefined"&&typeof window.confirm==="function")
+          ? window.confirm(`⚠️ This removes ${removedCount} of ${p.length} products (the list drops from ${p.length} to ${n.length}).\n\nThat looks like a mass delete or a glitch. Delete them from the cloud too?\n\nOK = delete them · Cancel = keep everything`)
+          : true;
+        if(!ok){
+          try{ LS.set("restopos_items_guard",{at:new Date().toISOString(),prevCount:p.length,nextCount:n.length,declined:removedCount}); }catch(_){}
+          return p; // aborted — nothing changes locally or in the cloud
+        }
+      }
+    }
+    LS.set("restopos_items",n);
     // High-water mark: remember the largest product count this device has ever
     // held, so a sudden collapse (wipe/glitch) can be detected and recovered.
     try{ const hw=LS.get("restopos_items_hw")||{count:0}; if(n.length>(hw.count||0)) LS.set("restopos_items_hw",{count:n.length,at:new Date().toISOString()}); }catch(_){}
-    if(catalogueSubOn()){
+    if(catOn){
       // R1 cutover active: persist only CHANGED products to the subcollection and
       // delete removed ones (not the whole blob), and stop blob-syncing the catalogue.
       try{
         const prevById=new Map((p||[]).map(x=>[String(x.id),x]));
         const nextIds=new Set();
         for(const it of n){ nextIds.add(String(it.id)); const old=prevById.get(String(it.id)); if(!old||JSON.stringify(old)!==JSON.stringify(it)) catalogueCloud.persist(it); }
-        // GUARD: never let a glitched/collapsed local list mass-delete the cloud
-        // catalogue. If a single change would remove more than half of a sizeable
-        // previous list, that is almost certainly a wipe (e.g. a bad restore set
-        // items to a handful), NOT a manual edit — so keep the additions but SKIP
-        // the deletes, leaving the authoritative cloud copy intact for Recover.
-        const removed=[]; for(const it of (p||[])) if(!nextIds.has(String(it.id))) removed.push(it.id);
-        const bulkWipe=(p&&p.length>=20)&&removed.length>Math.floor(p.length*0.5);
-        if(bulkWipe){
-          console.error(`[Catalogue] GUARD: refused to delete ${removed.length}/${p.length} products from the cloud in one step — looks like a reset, not an edit. Additions saved; use ☁️ Recover to restore the list. To intentionally clear many items, remove them in smaller batches.`);
-          try{ LS.set("restopos_items_guard",{at:new Date().toISOString(),prevCount:p.length,nextCount:n.length,blocked:removed.length}); }catch(_){}
-        } else {
-          for(const id of removed) catalogueCloud.remove(id);
-        }
+        for(const it of (p||[])) if(!nextIds.has(String(it.id))) catalogueCloud.remove(it.id);
       }catch(e){console.error("[Catalogue] subcollection write failed:",e.message);}
     } else if(_lic_setItems){ debouncedSync(_lic_setItems,"restopos_items",n); }
     if(n.length!==p.length)logActivity(n.length>p.length?"ITEM_ADDED":"ITEM_DELETED",{after:{itemCount:n.length}},currentUser?.role||"System");return n;});}
