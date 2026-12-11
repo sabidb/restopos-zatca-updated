@@ -181,11 +181,18 @@ export async function backfillCatalogue(items = []) {
   // product another till has intentionally deleted during a later backfill.
   const existing = await fb.getDocs(fb.collection(fb.db, "client_data", _lk, CATALOGUE_COLL));
   const deletedIds = new Set();
+  const existingIds = new Set();
   existing.forEach(d => {
     const data = d.data();
-    if (data && data.isDeleted === true) deletedIds.add(String(data.id ?? d.id));
+    const id = String(data?.id ?? d.id);
+    existingIds.add(id);
+    if (data && data.isDeleted === true) deletedIds.add(id);
   });
-  const list = (items || []).filter(i => i && i.id != null && !deletedIds.has(String(i.id)));
+  // Backfill only fills missing cloud documents. It must not overwrite an
+  // already-present cloud product with a possibly stale snapshot from another
+  // till. Normal edits flow through persistItem's per-product outbox.
+  const list = (items || []).filter(i => i && i.id != null &&
+    !deletedIds.has(String(i.id)) && !existingIds.has(String(i.id)));
   const batchLimit = 400;
   let written = 0, batches = 0;
   for (let i = 0; i < list.length; i += batchLimit) {
