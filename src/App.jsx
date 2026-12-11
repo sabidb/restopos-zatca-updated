@@ -33,7 +33,7 @@ import { getDeviceInvoicePrefix, buildSaleInvoiceId, buildDraftInvoiceId, buildZ
 import { nextCellId as _gridNextCellId } from "./lib/gridNav.js";
 import { resolveKeyOnRestore as _resolveKeyOnRestore } from "./lib/syncMerge.js";
 import { initDeviceRegistry, claimDevicePrefix, isDeviceRegistryReady, newOwnerNonce } from "./lib/deviceRegistry.js";
-import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, backfillCatalogue, retryPendingCatalogueWrites } from "./lib/catalogueCloud.js";
+import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, backfillCatalogue, retryPendingCatalogueWrites, getPendingCatalogueWrites } from "./lib/catalogueCloud.js";
 import { catalogueSubEnabled, setCatalogueSubEnabled, CATALOGUE_FLAG_KEY } from "./lib/catalogueFlag.js";
 import { initPurchaseStore, setPurchaseInvoicesLocal, loadPurchaseInvoices, flushPurchaseSync, subscribePurchaseChanges, getPurchaseRevision } from "./lib/purchaseStore.js";
 import { initPOStore, setPurchaseOrdersLocal, loadPurchaseOrders } from "./lib/poStore.js";
@@ -14903,22 +14903,31 @@ function InvoiceEnhancements({sales,items,license,company}){
 // means the cloud copy is pending or failed and retries will continue.
 function SyncFailureNotice(){
   const [status,setStatus]=useState(()=>getSyncStatus());
+  const [cataloguePending,setCataloguePending]=useState(0);
   useEffect(()=>{
-    const refresh=()=>setStatus(getSyncStatus());
+    let alive=true;
+    const refresh=()=>{
+      setStatus(getSyncStatus());
+      const lic=LS.get("restopos_license_v2")?.licenseKey;
+      if(lic)getPendingCatalogueWrites(lic).then(q=>{if(alive)setCataloguePending(q.length);}).catch(()=>{if(alive)setCataloguePending(-1);});
+    };
     refresh();
     const id=setInterval(refresh,5000);
     window.addEventListener("online",refresh);
     window.addEventListener("restopos-sync-status",refresh);
-    return()=>{clearInterval(id);window.removeEventListener("online",refresh);window.removeEventListener("restopos-sync-status",refresh);};
+    window.addEventListener("restopos-catalogue-outbox-status",refresh);
+    return()=>{alive=false;clearInterval(id);window.removeEventListener("online",refresh);window.removeEventListener("restopos-sync-status",refresh);window.removeEventListener("restopos-catalogue-outbox-status",refresh);};
   },[]);
   const bad=Object.values(status||{}).filter(s=>s&&s.ok!==true);
-  if(!bad.length)return null;
+  if(!bad.length&&!cataloguePending)return null;
   const names=bad.map(s=>s.key).filter(Boolean).slice(0,5).join(", ");
   const detail=bad.find(s=>s.message)?.message;
   return <div role="alert" style={{padding:"8px 12px",background:"#fff1df",borderBottom:"1px solid #d97706",color:"#7c2d12",fontSize:11.5,fontWeight:700,display:"flex",flexWrap:"wrap",gap:6,alignItems:"center"}}>
-    <span>⚠ Cloud backup pending/failed ({bad.length})</span>
+    {bad.length>0&&<span>⚠ Cloud backup pending/failed ({bad.length})</span>}
     {names&&<span style={{fontWeight:600}}>· {names}</span>}
-    <span style={{fontWeight:500}}>· Sales are saved locally; automatic retry is active.</span>
+    {cataloguePending>0&&<span>· {cataloguePending} product change(s) awaiting cloud confirmation</span>}
+    {cataloguePending<0&&<span>· Product sync status unavailable — check this till's storage</span>}
+    <span style={{fontWeight:500}}>· Automatic retry is active; do not clear browser data while changes are pending.</span>
     {detail&&<span style={{fontWeight:500,opacity:.85}}>· {detail}</span>}
   </div>;
 }
