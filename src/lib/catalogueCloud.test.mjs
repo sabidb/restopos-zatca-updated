@@ -21,8 +21,8 @@ function mockFb() {
       const prefix = collRef.__coll + "/";
       const docs = [...store.entries()]
         .filter(([p]) => p.startsWith(prefix) && !p.slice(prefix.length).includes("/"))
-        .map(([path, d]) => ({ path, data: d }));
-      return { forEach: cb => docs.forEach(d => cb({ id: d.path.split("/").at(-1), data: () => d.data })) };
+        .map(([path, data]) => ({ id: path.split("/").pop(), data }));
+      return { forEach: cb => docs.forEach(d => cb({ id: d.id, data: () => d.data })) };
     },
     writeBatch: () => {
       const ops = [];
@@ -37,10 +37,11 @@ function mockFb() {
 
 function mockOutbox() {
   const store = new Map();
+  const copy = x => x == null ? x : JSON.parse(JSON.stringify(x));
   return {
-    put: async op => store.set(op.opId, structuredClone(op)),
-    get: async id => store.has(id) ? structuredClone(store.get(id)) : undefined,
-    all: async () => [...store.values()].map(x => structuredClone(x)),
+    put: async op => store.set(op.opId, copy(op)),
+    get: async id => copy(store.get(id)),
+    all: async () => [...store.values()].map(copy),
     delete: async id => store.delete(id),
     _store: store,
   };
@@ -60,13 +61,12 @@ test("persist writes one document per product and clears its durable outbox entr
   assert.equal((await getPendingCatalogueWrites()).length, 0);
 });
 
-test("loadAllItems returns the whole catalogue; remove deletes one", async () => {
+test("loadAllItems returns active products and remove leaves a recoverable tombstone", async () => {
   await persistItem({ id: 1, name: "A" });
   await persistItem({ id: 2, name: "B" });
   assert.equal((await loadAllItems()).length, 2);
   await removeItem(1);
-  const all = await loadAllItems();
-  assert.deepEqual(all.map(i => i.id).sort(), [2]);
+  assert.deepEqual((await loadAllItems()).map(i => i.id).sort(), [2]);
   assert.equal(fb._store.get(`client_data/LK1/${CATALOGUE_COLL}/1`).isDeleted, true);
 });
 
@@ -85,8 +85,7 @@ test("backfill does not resurrect a cloud tombstone from a stale till", async ()
   fb._store.set(path, { id: 9, isDeleted: true, deletedAt: "2026-12-10T00:00:00.000Z" });
   const result = await backfillCatalogue([{ id: 9, name: "Deleted item" }, { id: 10, name: "Active item" }]);
   assert.equal(result.written, 1);
-  const all = await loadAllItems();
-  assert.deepEqual(all.map(x => x.id), [10]);
+  assert.deepEqual((await loadAllItems()).map(x => x.id), [10]);
   assert.equal(fb._store.get(path).isDeleted, true);
 });
 
@@ -129,7 +128,7 @@ test("failed product write remains in durable outbox and retries successfully", 
 
 test("failed product deletion remains queued and is retried", async () => {
   await persistItem({ id: 55, name: "Sugar" });
-  fb.setDoc = async (ref, data, options) => {
+  fb.setDoc = async (ref, data) => {
     if (data.isDeleted) throw new Error("network down");
     fb._store.set(ref.__path, data);
   };
@@ -164,6 +163,7 @@ test("a newer product edit queued during an in-flight write is applied last", as
   const firstWrite = persistItem({ id: 77, name: "Old" });
   await new Promise(resolve => setImmediate(resolve));
   const secondWrite = persistItem({ id: 77, name: "New" });
+  while (!release) await new Promise(resolve => setImmediate(resolve));
   release();
   await Promise.all([firstWrite, secondWrite]);
   assert.equal((await loadAllItems())[0].name, "New");
