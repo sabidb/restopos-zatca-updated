@@ -1324,9 +1324,14 @@ async function restoreFromFirestore(licenseKey){
       if(data[key]==null) return;
       try{
         const cloudParsed=JSON.parse(data[key]);
+        if(key==="restopos_items"){
+          const localParsed=LS.get(key)||[];
+          const { value, changed } = _resolveKeyOnRestore(key, localParsed, cloudParsed, null, data[`${key}_updatedAt`]||null);
+          if(changed){LS.set(key,value);restored++;}
+          return;
+        }
         const localRaw=localStorage.getItem(key);
         if(localRaw==null){
-          // Nothing local yet — take the cloud copy wholesale.
           localStorage.setItem(key,data[key]); restored++; return;
         }
         let localParsed; try{ localParsed=JSON.parse(localRaw); }
@@ -15060,7 +15065,7 @@ function BackupManager({sales,items,lang="en"}){
       const data=r.data;
       const count=(data&&data.itemCount!=null)?data.itemCount:"?";
       if(!confirm(`Restore from ${name}?\nThis snapshot holds ${count} product(s) and will OVERWRITE the current data on this device.`))return;
-      if(data&&data.keys){ for(const k in data.keys){ if(k&&k.startsWith("restopos_")){ try{ localStorage.setItem(k,data.keys[k]); }catch(_){} } } }
+      if(data&&data.keys){ for(const k in data.keys){ if(k&&k.startsWith("restopos_")){ try{ if(k==="restopos_items")LS.set(k,JSON.parse(data.keys[k]||"[]")); else localStorage.setItem(k,data.keys[k]); }catch(_){} } } }
       else {
         if(data.sales)LS.set("restopos_sales",data.sales); if(data.items)LS.set("restopos_items",data.items);
         if(data.customers)LS.set("restopos_customers",data.customers); if(data.expenses)LS.set("restopos_expenses",data.expenses);
