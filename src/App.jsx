@@ -1753,9 +1753,11 @@ function ClientLogin({license,onSuccess,onForgotPassword,onBack,onTryTrial}){
         deviceId:getDeviceId(),deviceLabel:getDeviceLabel()}),20000,"login verify");
       const result=res.data;
       if(result?.deviceStatus==="pending")return false; // still waiting; keep polling
-      if(result?.token){
-        try{await signInWithCustomToken(auth,result.token);}
-        catch(authErr){console.warn("[Login] token sign-in after approval failed (non-fatal):",authErr.message);}
+      if(!result?.token)return false;
+      try{await signInWithCustomToken(auth,result.token);}
+      catch(authErr){
+        console.error("[Login] token sign-in after approval failed:",authErr.message);
+        return false;
       }
       const local=await makeLocalCreds(enteredUser,password,{approved:true,active:true});
       LS.set("restopos_client_creds",{...local});
@@ -1881,11 +1883,18 @@ function ClientLogin({license,onSuccess,onForgotPassword,onBack,onTryTrial}){
             clearFailedAttempts();
             setWaitingApproval(true);setLoading(false);return;
           }
-          // ✅ Server verified everything — sign in with the issued custom token.
+          // ✅ Server verified everything — require Firebase Auth to accept the
+          // custom token before saving local approved credentials or entering POS.
+          if(!result?.token){
+            setError("The server verified this account but did not issue a secure session. Please retry or contact support.");
+            setLoading(false);diagnosed=true;return;
+          }
           try{
-            await signInWithCustomToken(auth,result.token);
+            await withTimeout(signInWithCustomToken(auth,result.token),15000,"secure session sign-in");
           }catch(authErr){
-            console.warn("[Login] signInWithCustomToken failed (non-fatal):",authErr.message);
+            console.error("[Login] secure session sign-in failed:",authErr.message);
+            setError("Your credentials were accepted, but the secure session could not be established. Check the connection and try again. (technical: "+authErr.message+")");
+            setLoading(false);diagnosed=true;return;
           }
           // Store a device-local offline verifier (never the server hash). We
           // only reach this line once the server has issued a token, which means
