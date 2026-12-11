@@ -67,6 +67,7 @@ test("loadAllItems returns the whole catalogue; remove deletes one", async () =>
   await removeItem(1);
   const all = await loadAllItems();
   assert.deepEqual(all.map(i => i.id).sort(), [2]);
+  assert.equal(fb._store.get(`client_data/LK1/${CATALOGUE_COLL}/1`).isDeleted, true);
 });
 
 test("backfill writes everything in batches of <=400 and is idempotent", async () => {
@@ -117,14 +118,18 @@ test("failed product write remains in durable outbox and retries successfully", 
 
 test("failed product deletion remains queued and is retried", async () => {
   await persistItem({ id: 55, name: "Sugar" });
-  fb.deleteDoc = async () => { throw new Error("network down"); };
+  fb.setDoc = async (ref, data, options) => {
+    if (data.isDeleted) throw new Error("network down");
+    fb._store.set(ref.__path, data);
+  };
   initCatalogueCloud({ ...fb, outbox });
   assert.equal(await removeItem(55), false);
   assert.equal((await getPendingCatalogueWrites()).length, 1);
-  fb.deleteDoc = async ref => { fb._store.delete(ref.__path); };
+  fb.setDoc = async (ref, data) => { fb._store.set(ref.__path, data); };
   const result = await retryPendingCatalogueWrites("LK1");
   assert.equal(result.remaining, 0);
   assert.equal((await loadAllItems()).length, 0);
+  assert.equal(fb._store.get(`client_data/LK1/${CATALOGUE_COLL}/55`).isDeleted, true);
 });
 
 test("catalogue read failure rejects instead of masquerading as an empty catalogue", async () => {
