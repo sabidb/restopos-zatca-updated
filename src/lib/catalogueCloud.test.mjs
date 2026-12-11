@@ -58,6 +58,36 @@ test("backfill writes everything in batches of <=400 and is idempotent", async (
   assert.equal((await loadAllItems()).length, 401);
 });
 
+test("backfill retries a transient batch failure instead of aborting the backup", async () => {
+  // First commit throws once (e.g. a network blip), then succeeds. Without the
+  // retry an imported catalogue could end up only partly in the cloud, or not at
+  // all, with no second attempt — the durability hole we are closing.
+  let fail = true;
+  const flaky = mockFb();
+  const realBatch = flaky.writeBatch;
+  flaky.writeBatch = (db) => {
+    const b = realBatch(db);
+    const commit = b.commit;
+    b.commit = async () => { if (fail) { fail = false; throw new Error("network blip"); } return commit(); };
+    return b;
+  };
+  initCatalogueCloud(flaky); setCatalogueLicense("LK1");
+  const items = [{ id: 1, name: "A" }, { id: 2, name: "B" }];
+  const r = await backfillCatalogue(items, { backoffMs: 0 });  // no real delay in tests
+  assert.equal(r.written, 2);
+  assert.equal((await loadAllItems()).length, 2);
+});
+
+test("backfill throws after exhausting retries so the caller keeps the pending marker", async () => {
+  const dead = mockFb();
+  dead.writeBatch = (db) => ({ set: () => {}, commit: async () => { throw new Error("still down"); } });
+  initCatalogueCloud(dead); setCatalogueLicense("LK1");
+  await assert.rejects(
+    () => backfillCatalogue([{ id: 1 }], { retries: 2, backoffMs: 0 }),
+    /still down/
+  );
+});
+
 test("no license → safe no-ops", async () => {
   setCatalogueLicense(null);
   await persistItem({ id: 9, name: "X" });

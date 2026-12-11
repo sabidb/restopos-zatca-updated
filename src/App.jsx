@@ -35,6 +35,7 @@ import { resolveKeyOnRestore as _resolveKeyOnRestore } from "./lib/syncMerge.js"
 import { initDeviceRegistry, claimDevicePrefix, isDeviceRegistryReady, newOwnerNonce } from "./lib/deviceRegistry.js";
 import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, backfillCatalogue } from "./lib/catalogueCloud.js";
 import { catalogueSubEnabled, setCatalogueSubEnabled, CATALOGUE_FLAG_KEY } from "./lib/catalogueFlag.js";
+import { markBackupPending as markCatalogueBackupPending, readBackupPending as readCatalogueBackupPending, clearBackupPending as clearCatalogueBackupPending, backupDecision as catalogueBackupDecision } from "./lib/catalogueBackup.js";
 import { initPurchaseStore, setPurchaseInvoicesLocal, loadPurchaseInvoices, flushPurchaseSync, subscribePurchaseChanges, getPurchaseRevision } from "./lib/purchaseStore.js";
 import { initPOStore, setPurchaseOrdersLocal, loadPurchaseOrders } from "./lib/poStore.js";
 import { initPurchaseCloud, setPurchaseCloudLicense, purchaseDocsCloud, purchaseOrdersCloud, mergeById } from "./lib/purchaseCloud.js";
@@ -9592,7 +9593,7 @@ function Create({items,setItems,promos,setPromos,lang="en",onRecoverCatalogue}){
     {showImport&&<ImportWizard
       items={items}
       categories={categories}
-      onApply={(newItems,updatedById)=>{const prev=LS.get("restopos_items")||[];const merged=[...prev.map(it=>updatedById.get(it.id)||it),...newItems];setItems(merged);safeguardImportedCatalogue(merged);}}
+      onApply={(newItems,updatedById)=>{const prev=LS.get("restopos_items")||[];const merged=[...prev.map(it=>updatedById.get(it.id)||it),...newItems];setItems(merged);safeguardImportedCatalogue(merged);ensureCatalogueBackedUp({fromImport:true});}}
       onPersist={(k,d)=>{const lic=LS.get("restopos_license_v2")?.licenseKey;if(lic)debouncedSync(lic,k,d);}}
       onTemplate={downloadTemplate}
       onClose={()=>setShowImport(false)}
@@ -18212,6 +18213,7 @@ export default function App(){
       // version of "Sync Now", which clients were never reliably pressing.
       hydrateCatalogueFromCloud()
         .then(()=>autoMigrateCatalogueIfNeeded())
+        .then(()=>ensureCatalogueBackedUp())
         .catch(e=>console.warn("[Catalogue] boot hydrate/migrate failed:",e.message));
     },9800);
     setTimeout(async()=>{
@@ -18805,6 +18807,72 @@ export default function App(){
     }
     return {ok:true,changed:false,cloud:cloudLen,local:localLen};
   }
+  // ── Durable catalogue backup (imports can't be lost) ───────────────────────
+  // After an import, the catalogue must reach the per-product subcollection — the
+  // only place a large catalogue survives, since it can't fit the 350 KB blob.
+  // The old import path tried ONCE and gave up silently when offline / not yet
+  // authed, so an imported catalogue could stay local-only and vanish on a
+  // reinstall. This keeps a "backup pending" marker until the cloud is VERIFIED
+  // to hold the whole catalogue, and is retried on import, on boot, on reconnect,
+  // and on a timer. Pure decisions live in catalogueBackup.js (unit-tested).
+  const _catBackupBusy=useRef(false);
+  async function ensureCatalogueBackedUp({fromImport=false}={}){
+    if(_catBackupBusy.current) return {ok:false,reason:"busy"};
+    _catBackupBusy.current=true;
+    try{
+      const lk=license?.licenseKey||LS.get("restopos_license_v2")?.licenseKey;
+      if(!lk) return {ok:false,reason:"no-license"};
+      const local=LS.get("restopos_items")||[];
+      const online=(typeof navigator==="undefined")||navigator.onLine!==false;
+      if(fromImport && local.length>0) markCatalogueBackupPending(LS,{count:local.length});
+      const pending=readCatalogueBackupPending(LS);
+      // Nothing to do unless an import is in flight, a marker is pending, or the
+      // catalogue is large enough that the blob can't be trusted to carry it.
+      let bytes=0; try{ bytes=new TextEncoder().encode(JSON.stringify(local)).length; }catch(_){ bytes=0; }
+      const atRisk = bytes>=210000 || local.length>=1000;
+      if(!fromImport && !pending && !atRisk) return {ok:true,reason:"blob-safe"};
+      const d0=catalogueBackupDecision({localCount:local.length,cloudCount:null,pending,online});
+      if(d0.action==="skip-empty"){ clearCatalogueBackupPending(LS); return {ok:true,reason:"empty"}; }
+      if(d0.action==="skip-offline") return {ok:false,reason:"offline"}; // keep marker, retry later
+      setCatalogueLicense(lk);
+      // Load the current cloud count. A load failure means we can't verify — keep
+      // the marker and retry; never clear it on uncertainty.
+      let cloudCount=null;
+      try{ cloudCount=(await loadCatalogueCloud()).length; }
+      catch(e){ if(local.length>0) markCatalogueBackupPending(LS,{count:local.length}); return {ok:false,reason:"load-failed"}; }
+      const d=catalogueBackupDecision({localCount:local.length,cloudCount,pending,online});
+      if(d.action==="already-safe"){ try{ setCatalogueSubEnabled(true); }catch(_){}; clearCatalogueBackupPending(LS); return {ok:true,reason:"already-safe",cloud:cloudCount,local:local.length}; }
+      // d.action==="backup": push every product, then VERIFY by re-reading the count.
+      try{
+        await backfillCatalogue(local);
+        let after=null; try{ after=(await loadCatalogueCloud()).length; }catch(_){ after=null; }
+        if(after!=null && after>=local.length){
+          try{ setCatalogueSubEnabled(true); }catch(_){}
+          clearCatalogueBackupPending(LS);
+          console.log(`[Catalogue] backup verified — ${after} products safe in the cloud.`);
+          return {ok:true,reason:"backed-up",cloud:after,local:local.length};
+        }
+        markCatalogueBackupPending(LS,{count:local.length}); // not verified — retry later
+        return {ok:false,reason:"unverified",cloud:after,local:local.length};
+      }catch(e){
+        markCatalogueBackupPending(LS,{count:local.length});
+        console.warn("[Catalogue] backup attempt failed, will retry:",e&&e.message);
+        return {ok:false,reason:"backfill-failed",error:e&&e.message};
+      }
+    }finally{ _catBackupBusy.current=false; }
+  }
+  // Keep retrying a pending catalogue backup until the cloud is VERIFIED: fire on
+  // reconnect (the [isOnline] dep + the immediate run) and on a slow timer, so an
+  // import made offline or during a cold start still reaches the cloud later. It
+  // is a cheap no-op when nothing is pending and the catalogue is blob-safe.
+  useEffect(()=>{
+    const run=()=>{ try{ if(readCatalogueBackupPending(LS)) ensureCatalogueBackedUp(); }catch(_){} };
+    const onOnline=()=>run();
+    if(typeof window!=="undefined") window.addEventListener("online",onOnline);
+    const timer=setInterval(run,90000);
+    run();
+    return ()=>{ if(typeof window!=="undefined") window.removeEventListener("online",onOnline); clearInterval(timer); };
+  },[isOnline]);
   // Auto-migrate a client onto the catalogue subcollection when their product
   // list is large enough to risk the 350 KB client_data blob cap. Migration used
   // to require a manual "Sync Now" / operator console step; a client who never ran
