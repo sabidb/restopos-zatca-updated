@@ -2278,15 +2278,24 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.14.20";
-const APP_VERSION_FULL="RestoPOS v29.14.20 · ZATCA Phase 2";
+const APP_VERSION="v29.14.21";
+const APP_VERSION_FULL="RestoPOS v29.14.21 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
+    version:"v29.14.21",
+    date:"11 Dec 2026",
+    badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "📦 Your product list can no longer vanish after an update or reinstall. A large catalogue is now backed up to the cloud automatically — on login, on every boot, and the moment you import — instead of only when you tapped “Sync Now”. It restores in full on any till, and a damaged till heals itself from the cloud on its next start.",
+      "🔐 Steadier sign-in. If the server is waking up, login now waits a little longer and retries once instead of failing, and the message tells apart “you’re offline” from “the server is busy” so a brief hiccup no longer looks like a lost account.",
+    ]
+  },
+  {
     version:"v29.14.17",
     date:"24 Nov 2026",
-    badge:"Latest",
     badgeColor:"#10b981",
     notes:[
       "🧾 A purchase invoice now stores the supplier's VAT & CR number on the document itself, so the input-VAT record keeps the supplier's tax identity even if the supplier is later edited or deleted.",
