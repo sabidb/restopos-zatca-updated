@@ -171,7 +171,7 @@ export async function loadAllItems() {
 }
 
 export async function backfillCatalogue(items = []) {
-  if (!ready()) throw new Error("Catalogue cloud is not initialized");
+  if (!ready()) return { written: 0, batches: 0 };
   // Read existing tombstones first. A stale till must never resurrect a
   // product another till has intentionally deleted during a later backfill.
   const existing = await fb.getDocs(fb.collection(fb.db, "client_data", _lk, CATALOGUE_COLL));
