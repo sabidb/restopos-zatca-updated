@@ -172,14 +172,22 @@ export async function loadAllItems() {
 
 export async function backfillCatalogue(items = []) {
   if (!ready()) throw new Error("Catalogue cloud is not initialized");
-  const list = (items || []).filter(i => i && i.id != null);
+  // Read existing tombstones first. A stale till must never resurrect a
+  // product another till has intentionally deleted during a later backfill.
+  const existing = await fb.getDocs(fb.collection(fb.db, "client_data", _lk, CATALOGUE_COLL));
+  const deletedIds = new Set();
+  existing.forEach(d => {
+    const data = d.data();
+    if (data && data.isDeleted === true) deletedIds.add(String(data.id ?? d.id));
+  });
+  const list = (items || []).filter(i => i && i.id != null && !deletedIds.has(String(i.id)));
   const batchLimit = 400;
   let written = 0, batches = 0;
   for (let i = 0; i < list.length; i += batchLimit) {
     const chunk = list.slice(i, i + batchLimit);
     const batch = fb.writeBatch(fb.db);
     for (const item of chunk) {
-      batch.set(fb.doc(fb.db, "client_data", _lk, CATALOGUE_COLL, String(item.id)), item);
+      batch.set(fb.doc(fb.db, "client_data", _lk, CATALOGUE_COLL, String(item.id)), { ...item, isDeleted: false });
     }
     await batch.commit();
     written += chunk.length;
