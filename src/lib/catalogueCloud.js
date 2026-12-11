@@ -11,32 +11,41 @@ const OUTBOX_STORE = "catalogue_outbox";
 let fb = null;
 let _lk = null;
 let _outbox = null;
+let _outboxDbPromise = null;
 const _inFlight = new Map();
 
 function openOutboxDb() {
   if (typeof indexedDB === "undefined") {
     return Promise.reject(new Error("IndexedDB unavailable; catalogue changes cannot be queued safely"));
   }
-  return new Promise((resolve, reject) => {
+  if (_outboxDbPromise) return _outboxDbPromise;
+  _outboxDbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(OUTBOX_DB, 1);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(OUTBOX_STORE)) db.createObjectStore(OUTBOX_STORE, { keyPath: "opId" });
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error("Could not open catalogue outbox"));
-    req.onblocked = () => reject(new Error("Catalogue outbox upgrade is blocked by another open tab"));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => { db.close(); _outboxDbPromise = null; };
+      resolve(db);
+    };
+    req.onerror = () => { _outboxDbPromise = null; reject(req.error || new Error("Could not open catalogue outbox")); };
+    req.onblocked = () => { _outboxDbPromise = null; reject(new Error("Catalogue outbox upgrade is blocked by another open tab")); };
   });
+  return _outboxDbPromise;
 }
 
 function idbRequest(mode, action) {
   return openOutboxDb().then(db => new Promise((resolve, reject) => {
     const tx = db.transaction(OUTBOX_STORE, mode);
     const store = tx.objectStore(OUTBOX_STORE);
-    let req;
+    let req, result;
     try { req = action(store); } catch (e) { reject(e); return; }
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => { result = req.result; };
     req.onerror = () => reject(req.error || new Error("Catalogue outbox operation failed"));
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = () => reject(tx.error || new Error("Catalogue outbox transaction failed"));
     tx.onabort = () => reject(tx.error || new Error("Catalogue outbox transaction aborted"));
   }));
 }
@@ -81,8 +90,14 @@ async function flushOperation(opId) {
       if (!fb || !fb.db || !op.licenseKey) return false;
       try {
         const ref = fb.doc(fb.db, "client_data", op.licenseKey, CATALOGUE_COLL, op.itemId);
-        if (op.type === "delete") await fb.deleteDoc(ref);
-        else await fb.setDoc(ref, op.item);
+        if (op.type === "delete") {
+          // Keep a tombstone instead of permanently deleting the cloud record.
+          // This preserves a recovery trail and prevents an accidental delete
+          // from erasing the only cloud copy of a product.
+          await fb.setDoc(ref, { isDeleted: true, deletedAt: op.queuedAt }, { merge: true });
+        } else {
+          await fb.setDoc(ref, { ...op.item, isDeleted: false, updatedAt: op.item.updatedAt || new Date().toISOString() });
+        }
         const latest = await _outbox.get(opId);
         if (!latest || latest.revision === op.revision) {
           await _outbox.delete(opId);
@@ -144,7 +159,10 @@ export async function loadAllItems() {
   try {
     const snap = await fb.getDocs(fb.collection(fb.db, "client_data", _lk, CATALOGUE_COLL));
     const out = [];
-    snap.forEach(d => out.push(d.data()));
+    snap.forEach(d => {
+      const item = d.data();
+      if (item && item.isDeleted !== true) out.push(item);
+    });
     return out;
   } catch (e) {
     console.error("[Catalogue] load failed:", e?.message || e);
