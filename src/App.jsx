@@ -1347,9 +1347,9 @@ async function restoreFromFirestore(licenseKey){
     try{
       setCatalogueLicense(licenseKey);
       const cloudItems=await loadCatalogueCloud();
-      let localLen=0; try{ localLen=(JSON.parse(localStorage.getItem("restopos_items")||"[]")||[]).length; }catch(_){}
+      const localLen=(LS.get("restopos_items")||[]).length;
       if(cloudItems&&cloudItems.length>localLen){
-        localStorage.setItem("restopos_items",JSON.stringify(cloudItems));
+        LS.set("restopos_items",cloudItems);
         try{ localStorage.setItem(CATALOGUE_FLAG_KEY,"true"); }catch(_){}
         restored++;
         console.log(`[Catalogue] Restored ${cloudItems.length} products from the cloud subcollection`);
@@ -18162,9 +18162,9 @@ export default function App(){
         const r=await api.readCurrentSnapshot();
         if(!r||!r.success||!r.data||!r.data.keys)return;
         const snapItems=(()=>{try{return (JSON.parse(r.data.keys["restopos_items"]||"[]")||[]).length;}catch(_){return 0;}})();
-        const curItems=(()=>{try{return (JSON.parse(localStorage.getItem("restopos_items")||"[]")||[]).length;}catch(_){return 0;}})();
+        const curItems=(LS.get("restopos_items")||[]).length;
         if(snapItems>0 && curItems<Math.max(1,Math.floor(snapItems*0.5))){
-          for(const k in r.data.keys){ if(k&&k.startsWith("restopos_")){ try{ localStorage.setItem(k,r.data.keys[k]); }catch(_){} } }
+          for(const k in r.data.keys){ if(k&&k.startsWith("restopos_")){ try{ if(k==="restopos_items")LS.set(k,JSON.parse(r.data.keys[k]||"[]")); else localStorage.setItem(k,r.data.keys[k]); }catch(_){} } }
           sessionStorage.setItem("restopos_local_restored","1");
           console.log(`[LocalFirst] Restored ${snapItems} products from the desktop file (device had ${curItems}); reloading.`);
           window.location.reload();
@@ -18177,7 +18177,7 @@ export default function App(){
   useEffect(()=>{
     const savedLic=LS.get("restopos_license_v2");
     if(!savedLic?.licenseKey)return;
-    const hasLocalData=localStorage.getItem("restopos_items");
+    const hasLocalData=LS.get("restopos_items");
     if(!hasLocalData){
       // New device — restore everything from Firestore. Register this device's
       // UID on the account FIRST: client_data reads are gated on the caller
