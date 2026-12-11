@@ -21,8 +21,8 @@ function mockFb() {
       const prefix = collRef.__coll + "/";
       const docs = [...store.entries()]
         .filter(([p]) => p.startsWith(prefix) && !p.slice(prefix.length).includes("/"))
-        .map(([, d]) => d);
-      return { forEach: cb => docs.forEach(d => cb({ data: () => d })) };
+        .map(([path, d]) => ({ path, data: d }));
+      return { forEach: cb => docs.forEach(d => cb({ id: d.path.split("/").at(-1), data: () => d.data })) };
     },
     writeBatch: () => {
       const ops = [];
@@ -78,6 +78,16 @@ test("backfill writes everything in batches of <=400 and is idempotent", async (
   assert.equal((await loadAllItems()).length, 401);
   await backfillCatalogue(items);
   assert.equal((await loadAllItems()).length, 401);
+});
+
+test("backfill does not resurrect a cloud tombstone from a stale till", async () => {
+  const path = `client_data/LK1/${CATALOGUE_COLL}/9`;
+  fb._store.set(path, { id: 9, isDeleted: true, deletedAt: "2026-12-10T00:00:00.000Z" });
+  const result = await backfillCatalogue([{ id: 9, name: "Deleted item" }, { id: 10, name: "Active item" }]);
+  assert.equal(result.written, 1);
+  const all = await loadAllItems();
+  assert.deepEqual(all.map(x => x.id), [10]);
+  assert.equal(fb._store.get(path).isDeleted, true);
 });
 
 test("no license → safe no-ops", async () => {
