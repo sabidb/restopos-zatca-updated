@@ -1513,7 +1513,17 @@ function SetCredentials({license,onDone}){
     return()=>window.removeEventListener("keydown",onKey);
   },[username,password,confirm]);
   return(
-    <div style={{minHeight:"100vh",background:"linear-gradient(135deg,#0a1628 0%,#1A3A5C 50%,#0a2818 100%)",display:"flex",alignItems:"center",justifyContent:"center",padding:20,fontFamily:"'Plus Jakarta Sans',sans-serif"}}>
+    <div style={{minHeight:"100vh",background:"linear-gradient(135deg,#0a1628 0%,#1A3A5C 50%,#0a2818 100%)",display:"flex",alignItems:"center",justifyContent:"center",padding:20,fontFamily:"'Plus Jakarta Sans',sans-serif"}}> 
+      <style>{`@keyframes restoUpdateSpin{to{transform:rotate(360deg)}}@keyframes restoUpdatePulse{0%,100%{box-shadow:0 8px 28px rgba(16,185,129,.12)}50%{box-shadow:0 8px 34px rgba(16,185,129,.28)}}`}</style>
+      <button onClick={checkForPwaUpdate} disabled={updateState==="checking"||updateState==="installing"} aria-live="polite" title="Check and install the latest RestoPOS update" style={{position:"fixed",top:18,right:18,zIndex:1000,display:"flex",alignItems:"center",gap:10,minWidth:190,maxWidth:"calc(100vw - 36px)",padding:"11px 15px",background:"linear-gradient(135deg,rgba(16,185,129,.20),rgba(20,83,45,.28))",border:"1px solid rgba(52,211,153,.55)",borderRadius:14,color:"#ecfdf5",textAlign:"left",cursor:updateState==="checking"||updateState==="installing"?"wait":"pointer",backdropFilter:"blur(14px)",WebkitBackdropFilter:"blur(14px)",animation:updateState==="idle"?"restoUpdatePulse 3s ease-in-out infinite":"none",fontFamily:"inherit"}}>
+        <span style={{width:30,height:30,flexShrink:0,borderRadius:9,display:"flex",alignItems:"center",justifyContent:"center",background:"rgba(16,185,129,.2)",fontSize:16}}>
+          {updateState==="checking"||updateState==="installing"?<span style={{width:16,height:16,border:"2px solid rgba(167,243,208,.3)",borderTopColor:"#6ee7b7",borderRadius:"50%",animation:"restoUpdateSpin .8s linear infinite"}}/>:updateState==="done"?"✓":updateState==="error"?"!":"↻"}
+        </span>
+        <span style={{display:"flex",flexDirection:"column",gap:2,minWidth:0}}>
+          <span style={{fontSize:12,fontWeight:800}}>{updateState==="checking"?"Checking updates":updateState==="installing"?"Updating RestoPOS":updateState==="done"?"RestoPOS updated":updateState==="error"?"Update unavailable":"Download latest update"}</span>
+          <span style={{fontSize:10,color:"rgba(236,253,245,.72)",whiteSpace:"normal",lineHeight:1.25}}>{updateMessage}</span>
+        </span>
+      </button>
       <style>{`@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');*{box-sizing:border-box;margin:0;padding:0}`}</style>
       <div style={{width:"100%",maxWidth:460}}>
         <div style={{textAlign:"center",marginBottom:28}}>
@@ -1676,6 +1686,48 @@ function ClientLogin({license,onSuccess,onForgotPassword,onBack,onTryTrial}){
   const savedLicense=LS.get("restopos_license_v2");
   const needLicense=!savedLicense?.licenseKey;
   const [licenseKeyInput,setLicenseKeyInput]=useState("");
+  const [updateState,setUpdateState]=useState("idle");
+  const [updateMessage,setUpdateMessage]=useState("Check for the latest version");
+  const updateReloadRef=useRef(false);
+  async function checkForPwaUpdate(){
+    if(updateState==="checking"||updateState==="installing")return;
+    setUpdateState("checking");setUpdateMessage("Checking for updates…");
+    try{
+      if(!("serviceWorker" in navigator))throw new Error("PWA updates are unavailable in this browser.");
+      const registration=await navigator.serviceWorker.getRegistration("/");
+      if(!registration)throw new Error("Update service not found. Reopen RestoPOS online and try again.");
+      const reload=()=>{if(updateReloadRef.current)window.location.reload();};
+      navigator.serviceWorker.addEventListener("controllerchange",reload,{once:true});
+      await registration.update();
+      const activate=()=>{
+        if(!registration.waiting)return false;
+        updateReloadRef.current=true;setUpdateState("installing");setUpdateMessage("Installing latest version…");
+        registration.waiting.postMessage({type:"SKIP_WAITING"});
+        window.setTimeout(()=>{if(updateReloadRef.current){updateReloadRef.current=false;setUpdateState("done");setUpdateMessage("Update installed. Reload RestoPOS to finish.");}},12000);
+        return true;
+      };
+      if(activate())return;
+      const worker=registration.installing;
+      if(worker){
+        setUpdateState("installing");setUpdateMessage("Downloading latest app files…");
+        await new Promise((resolve,reject)=>{
+          const timer=window.setTimeout(()=>reject(new Error("Update download timed out. Please retry.")),30000);
+          const changed=()=>{
+            if(worker.state==="installed"||worker.state==="activated"){window.clearTimeout(timer);worker.removeEventListener("statechange",changed);resolve();}
+            else if(worker.state==="redundant"){window.clearTimeout(timer);worker.removeEventListener("statechange",changed);reject(new Error("The update could not be installed."));}
+          };
+          worker.addEventListener("statechange",changed);changed();
+        });
+        if(activate())return;
+      }
+      setUpdateState("done");setUpdateMessage("You're using the latest version");
+      window.setTimeout(()=>setUpdateState("idle"),5000);
+    }catch(error){
+      console.warn("[PWA Update] check failed:",error);
+      setUpdateState("error");setUpdateMessage(error?.message||"Update failed. Check your connection.");
+      window.setTimeout(()=>setUpdateState("idle"),7000);
+    }
+  }
 
   // Local attempt counter. This is a courtesy, not a security control — the
   // real throttle is per-IP in the verifyLogin function, which a browser
@@ -2008,9 +2060,7 @@ function ClientLogin({license,onSuccess,onForgotPassword,onBack,onTryTrial}){
           <button onClick={handleLogin} disabled={loading} style={{width:"100%",marginTop:16,padding:13,background:loading?"#333":"linear-gradient(135deg,#1A6B4A,#134D36)",color:"#fff",border:"none",borderRadius:12,fontSize:15,fontWeight:800,cursor:loading?"not-allowed":"pointer",fontFamily:"inherit"}}>
             {loading?"Signing in…":"→ Sign In"}
           </button>
-          <a href="https://github.com/sabidb/restopos-desktop/releases/latest/download/RestoPOS-Setup.exe" download="RestoPOS-Setup.exe" target="_blank" rel="noopener noreferrer" style={{display:"flex",alignItems:"center",justifyContent:"center",gap:8,width:"100%",marginTop:14,padding:12,background:"rgba(240,165,0,0.12)",color:"#F0A500",border:"1px solid rgba(240,165,0,0.35)",borderRadius:10,fontSize:13,fontWeight:800,textDecoration:"none",cursor:"pointer",fontFamily:"inherit"}}>⬇️ Download latest Windows update</a>
-          <div style={{marginTop:6,textAlign:"center",fontSize:10,color:"rgba(255,255,255,0.35)"}}>Downloads the latest RestoPOS desktop installer. Your existing business data is stored separately.</div>
-          <button onClick={onForgotPassword} style={{width:"100%",marginTop:10,padding:10,background:"transparent",color:"rgba(255,255,255,0.35)",border:"1px solid rgba(255,255,255,0.1)",borderRadius:10,fontSize:12,cursor:"pointer",fontFamily:"inherit"}}>
+                    <button onClick={onForgotPassword} style={{width:"100%",marginTop:10,padding:10,background:"transparent",color:"rgba(255,255,255,0.35)",border:"1px solid rgba(255,255,255,0.1)",borderRadius:10,fontSize:12,cursor:"pointer",fontFamily:"inherit"}}>
             🔑 Forgot password?
           </button>
           {onBack&&(
