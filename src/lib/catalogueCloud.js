@@ -64,6 +64,9 @@ export function initCatalogueCloud(deps) {
 export function setCatalogueLicense(key) { _lk = key || null; }
 function ready() { return !!(fb && _lk); }
 function operationId(license, itemId) { return String(license) + "::" + String(itemId); }
+function emitOutboxStatus() {
+  try { if (typeof window !== "undefined") window.dispatchEvent(new Event("restopos-catalogue-outbox-status")); } catch (_) {}
+}
 
 async function enqueue(type, itemId, item) {
   if (!_lk) throw new Error("Catalogue licence is not set");
@@ -77,6 +80,7 @@ async function enqueue(type, itemId, item) {
     queuedAt: new Date().toISOString(),
   };
   await _outbox.put(op);
+  emitOutboxStatus();
   return op.opId;
 }
 
@@ -101,6 +105,7 @@ async function flushOperation(opId) {
         const latest = await _outbox.get(opId);
         if (!latest || latest.revision === op.revision) {
           await _outbox.delete(opId);
+          emitOutboxStatus();
           return true;
         }
         // A newer edit arrived while this request was in flight. Apply it next.
