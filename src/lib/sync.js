@@ -76,7 +76,7 @@ async function readQueueDb(){
   });
 }
 function persistQueueDb(queue){
-  _queuePersistChain=_queuePersistChain.then(async()=>{
+  _queuePersistChain=_queuePersistChain.catch(()=>{}).then(async()=>{
     const db=await openQueueDb();
     await new Promise((resolve,reject)=>{
       const tx=db.transaction(SYNC_QUEUE_STORE,"readwrite"),store=tx.objectStore(SYNC_QUEUE_STORE);
