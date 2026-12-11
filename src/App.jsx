@@ -33,7 +33,7 @@ import { getDeviceInvoicePrefix, buildSaleInvoiceId, buildDraftInvoiceId, buildZ
 import { nextCellId as _gridNextCellId } from "./lib/gridNav.js";
 import { resolveKeyOnRestore as _resolveKeyOnRestore } from "./lib/syncMerge.js";
 import { initDeviceRegistry, claimDevicePrefix, isDeviceRegistryReady, newOwnerNonce } from "./lib/deviceRegistry.js";
-import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, backfillCatalogue, retryPendingCatalogueWrites, getPendingCatalogueWrites } from "./lib/catalogueCloud.js";
+import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, backfillCatalogue, retryPendingCatalogueWrites, getPendingCatalogueWrites, getCatalogueIdSets, purgeOldTombstones } from "./lib/catalogueCloud.js";
 import { catalogueSubEnabled, setCatalogueSubEnabled, CATALOGUE_FLAG_KEY } from "./lib/catalogueFlag.js";
 import { initPurchaseStore, setPurchaseInvoicesLocal, loadPurchaseInvoices, flushPurchaseSync, subscribePurchaseChanges, getPurchaseRevision } from "./lib/purchaseStore.js";
 import { initPOStore, setPurchaseOrdersLocal, loadPurchaseOrders } from "./lib/poStore.js";
@@ -2287,15 +2287,25 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.14.21";
-const APP_VERSION_FULL="RestoPOS v29.14.21 · ZATCA Phase 2";
+const APP_VERSION="v29.14.22";
+const APP_VERSION_FULL="RestoPOS v29.14.22 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
-    version:"v29.14.21",
+    version:"v29.14.22",
     date:"11 Dec 2026",
     badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "🗃️ Product changes are now saved on this till first, then sent to the cloud — so an edit, a new item or a deletion is never lost if the connection drops mid-save. Anything still pending retries automatically on reconnect, survives a reload, and is shown in the banner at the top.",
+      "♻️ Deleting a product is now recoverable. A deleted item is kept as a hidden record for 90 days instead of being erased, and one till can no longer wipe out a product another till is still using.",
+      "✅ “Sync Now” now confirms your products are actually present in the cloud before it reports success, instead of assuming the upload went through.",
+    ]
+  },
+  {
+    version:"v29.14.21",
+    date:"11 Dec 2026",
     badgeColor:"#10b981",
     notes:[
       "📦 Your product list can no longer vanish after an update or reinstall. A large catalogue is now backed up to the cloud automatically — on login, on every boot, and the moment you import — instead of only when you tapped “Sync Now”. It restores in full on any till, and a damaged till heals itself from the cloud on its next start.",
@@ -14965,12 +14975,14 @@ function CloudSyncStatus(){
       setCatalogueLicense(lic);
       await backfillCatalogue(localItems);
       await retryPendingCatalogueWrites(lic);
-      const cloudItems=await loadCatalogueCloud();
-      const cloudIds=new Set(cloudItems.map(item=>String(item.id)));
-      const missing=localItems.filter(item=>item&&item.id!=null&&!cloudIds.has(String(item.id)));
+      const {liveIds,deletedIds}=await getCatalogueIdSets(lic);
+      // A product deleted on another till is tombstoned in the cloud, so it is
+      // intentionally absent from the live set. Treat a tombstoned id as
+      // accounted-for, otherwise the backup would cry wolf for stale local rows.
+      const missing=localItems.filter(item=>item&&item.id!=null&&!liveIds.has(String(item.id))&&!deletedIds.has(String(item.id)));
       if(missing.length)throw new Error(`${missing.length} local product(s) are not confirmed in the cloud catalogue`);
       setCatalogueSubEnabled(true);
-      catalogueCount=cloudItems.length;
+      catalogueCount=liveIds.size;
       const failedKeys=SYNC_KEYS.filter(key=>key!=="restopos_items"&&localStorage.getItem(key)&&getSyncStatus()[key]?.ok!==true);
       if(failedKeys.length)throw new Error("Some cloud data is still pending: "+failedKeys.join(", "));
       const now=new Date().toLocaleString("en-SA");
@@ -18024,6 +18036,17 @@ export default function App(){
     // periodic safety tick. Failed writes remain queued across browser reloads.
     if(lic)retryPendingSync(lic).catch(e=>console.warn("[Sync] retry queue:",e?.message));
     if(lic)retryPendingCatalogueWrites(lic).catch(e=>console.warn("[Catalogue] retry queue:",e?.message));
+    // Cap tombstone read cost: purge deletes older than the recovery window, at
+    // most once per 24h across the app so it never competes with normal sync.
+    if(lic&&typeof navigator!=="undefined"&&navigator.onLine!==false){
+      try{
+        const last=Number(localStorage.getItem("restopos_tombstone_purge_at")||0);
+        if(Date.now()-last>86400000){
+          localStorage.setItem("restopos_tombstone_purge_at",String(Date.now()));
+          purgeOldTombstones(lic).catch(e=>console.warn("[Catalogue] tombstone purge:",e?.message));
+        }
+      }catch(_){}
+    }
     // 1. Trigger when connection just came back
     if(justCameOnline){
       flushPendingInvoices();

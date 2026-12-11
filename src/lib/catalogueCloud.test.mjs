@@ -5,7 +5,7 @@ import {
   initCatalogueCloud, setCatalogueLicense,
   persistItem, removeItem, loadAllItems, backfillCatalogue,
   catalogueCloud, buildBarcodeIndex, CATALOGUE_COLL, retryPendingCatalogueWrites,
-  getPendingCatalogueWrites,
+  getPendingCatalogueWrites, getCatalogueIdSets, purgeOldTombstones,
 } from "./catalogueCloud.js";
 
 function mockFb() {
@@ -147,6 +147,45 @@ test("catalogue read failure rejects instead of masquerading as an empty catalog
   fb.getDocs = async () => { throw new Error("permission-denied"); };
   initCatalogueCloud({ ...fb, outbox });
   await assert.rejects(loadAllItems(), /permission-denied/);
+});
+
+test("without a durable outbox and no IndexedDB, writes fall back to a direct cloud write", async () => {
+  // No injected outbox → the module uses its default IndexedDB outbox, which is
+  // unavailable under node. A till in this state must still reach the cloud
+  // rather than silently dropping the change.
+  initCatalogueCloud({ ...fb });
+  assert.equal(typeof indexedDB, "undefined");
+  assert.equal(await persistItem({ id: 88, name: "Fallback" }), true);
+  const path = `client_data/LK1/${CATALOGUE_COLL}/88`;
+  assert.ok(fb._store.has(path));
+  assert.equal(fb._store.get(path).isDeleted, false);
+  assert.equal(await removeItem(88), true);
+  assert.equal(fb._store.get(path).isDeleted, true);
+});
+
+test("getCatalogueIdSets separates live product ids from tombstoned ids", async () => {
+  await persistItem({ id: 1, name: "A" });
+  await persistItem({ id: 2, name: "B" });
+  await removeItem(2);
+  const { liveIds, deletedIds } = await getCatalogueIdSets("LK1");
+  assert.deepEqual([...liveIds].sort(), ["1"]);
+  assert.deepEqual([...deletedIds].sort(), ["2"]);
+});
+
+test("purgeOldTombstones removes only tombstones older than the window", async () => {
+  const coll = `client_data/LK1/${CATALOGUE_COLL}`;
+  const old = new Date(Date.now() - 100 * 86400000).toISOString();
+  const recent = new Date(Date.now() - 1 * 86400000).toISOString();
+  fb._store.set(`${coll}/1`, { id: 1, name: "live" });
+  fb._store.set(`${coll}/2`, { id: 2, isDeleted: true, deletedAt: old });
+  fb._store.set(`${coll}/3`, { id: 3, isDeleted: true, deletedAt: recent });
+  fb._store.set(`${coll}/4`, { id: 4, isDeleted: true }); // no deletedAt → kept
+  const r = await purgeOldTombstones("LK1", 90);
+  assert.equal(r.purged, 1);
+  assert.ok(!fb._store.has(`${coll}/2`), "stale tombstone purged");
+  assert.ok(fb._store.has(`${coll}/3`), "recent tombstone kept");
+  assert.ok(fb._store.has(`${coll}/4`), "undated tombstone kept");
+  assert.ok(fb._store.has(`${coll}/1`), "live product kept");
 });
 
 test("a newer product edit queued during an in-flight write is applied last", async () => {

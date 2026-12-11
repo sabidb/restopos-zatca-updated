@@ -12,6 +12,7 @@ let fb = null;
 let _lk = null;
 let _outbox = null;
 let _outboxDbPromise = null;
+let _usingDefaultOutbox = true;
 const _inFlight = new Map();
 
 function openOutboxDb() {
@@ -59,7 +60,35 @@ const indexedDbOutbox = {
 
 export function initCatalogueCloud(deps) {
   fb = deps;
+  _usingDefaultOutbox = !deps.outbox;
   _outbox = deps.outbox || indexedDbOutbox;
+}
+
+// True only when the real IndexedDB-backed outbox is in use but IndexedDB is
+// not available in this runtime (e.g. private-mode Safari, some embedded
+// webviews). Tests inject their own outbox, so they never take this path.
+function outboxUnavailable() {
+  return _usingDefaultOutbox && typeof indexedDB === "undefined";
+}
+
+// Best-effort direct Firestore write, used only as a fallback when the durable
+// outbox cannot be opened at all. It is NOT durable across reloads — a failure
+// here is lost — but it is strictly better than silently refusing to persist a
+// product change on a till that has no IndexedDB.
+async function directWrite(type, itemId, item) {
+  if (!fb || !fb.db || !_lk) return false;
+  try {
+    const ref = fb.doc(fb.db, "client_data", _lk, CATALOGUE_COLL, String(itemId));
+    if (type === "delete") {
+      await fb.setDoc(ref, { isDeleted: true, deletedAt: new Date().toISOString() }, { merge: true });
+    } else {
+      await fb.setDoc(ref, { ...item, isDeleted: false, updatedAt: (item && item.updatedAt) || new Date().toISOString() });
+    }
+    return true;
+  } catch (e) {
+    console.error("[Catalogue] direct write (no durable outbox) failed:", e?.message || e);
+    return false;
+  }
 }
 export function setCatalogueLicense(key) { _lk = key || null; }
 function ready() { return !!(fb && _lk); }
@@ -122,6 +151,7 @@ async function flushOperation(opId) {
 
 export async function persistItem(item) {
   if (!ready() || !item || item.id == null) return false;
+  if (outboxUnavailable()) return directWrite("upsert", item.id, item);
   try {
     const opId = await enqueue("upsert", item.id, item);
     return await flushOperation(opId);
@@ -133,6 +163,7 @@ export async function persistItem(item) {
 
 export async function removeItem(id) {
   if (!ready() || id == null) return false;
+  if (outboxUnavailable()) return directWrite("delete", id, null);
   try {
     const opId = await enqueue("delete", id, null);
     return await flushOperation(opId);
@@ -173,6 +204,62 @@ export async function loadAllItems() {
     console.error("[Catalogue] load failed:", e?.message || e);
     throw e; // Never turn a cloud outage into a believable empty catalogue.
   }
+}
+
+// Return the live and tombstoned product ids currently in the cloud
+// subcollection, in a single read. Callers that need to verify "is my local
+// catalogue backed up?" must treat a tombstoned id as accounted-for: a product
+// deleted on another till is intentionally absent from the live set, and must
+// not be reported as an unconfirmed/missing backup.
+export async function getCatalogueIdSets(license = _lk) {
+  const liveIds = new Set();
+  const deletedIds = new Set();
+  if (!fb || !fb.db || !license) return { liveIds, deletedIds };
+  const snap = await fb.getDocs(fb.collection(fb.db, "client_data", license, CATALOGUE_COLL));
+  snap.forEach(d => {
+    const data = d.data();
+    const id = String(data?.id ?? d.id);
+    if (data && data.isDeleted === true) deletedIds.add(id);
+    else liveIds.add(id);
+  });
+  return { liveIds, deletedIds };
+}
+
+// Permanently remove tombstones older than maxAgeDays. Tombstones exist to give
+// a recovery window after a delete and to stop a stale till from resurrecting a
+// deleted product; past that window they only add read cost to every
+// loadAllItems. Best-effort and idempotent — safe to run periodically.
+export async function purgeOldTombstones(license = _lk, maxAgeDays = 90) {
+  if (!fb || !fb.db || !license) return { purged: 0 };
+  const cutoff = Date.now() - maxAgeDays * 24 * 60 * 60 * 1000;
+  let snap;
+  try {
+    snap = await fb.getDocs(fb.collection(fb.db, "client_data", license, CATALOGUE_COLL));
+  } catch (e) {
+    console.error("[Catalogue] tombstone purge read failed:", e?.message || e);
+    return { purged: 0 };
+  }
+  const stale = [];
+  snap.forEach(d => {
+    const data = d.data();
+    if (data && data.isDeleted === true) {
+      const ts = Date.parse(data.deletedAt || "");
+      // Only purge tombstones with a parseable age past the cutoff. A tombstone
+      // with no/unreadable deletedAt is kept rather than risk erasing a recent
+      // delete whose timestamp we cannot trust.
+      if (Number.isFinite(ts) && ts < cutoff) stale.push(String(data?.id ?? d.id));
+    }
+  });
+  let purged = 0;
+  for (const id of stale) {
+    try {
+      await fb.deleteDoc(fb.doc(fb.db, "client_data", license, CATALOGUE_COLL, id));
+      purged++;
+    } catch (e) {
+      console.error("[Catalogue] tombstone purge delete failed:", e?.message || e);
+    }
+  }
+  return { purged };
 }
 
 export async function backfillCatalogue(items = []) {
