@@ -46,20 +46,41 @@ export async function loadAllItems() {
   } catch (e) { console.error("[Catalogue] load failed:", e.message); return []; }
 }
 
+const _sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 /**
- * One-time backfill: copy the existing in-blob catalogue into the subcollection,
- * in batches. Idempotent — each item is written by its id, so re-running is safe.
+ * Backfill the catalogue into the subcollection, in batches. Idempotent — each
+ * item is written by its id, so re-running is safe. Each batch is retried a few
+ * times with backoff so a transient network blip does not abort the whole backup
+ * (which previously left an imported catalogue only half in the cloud, or not at
+ * all, with no retry). A batch that still fails after its retries throws, so the
+ * caller keeps the pending marker and retries the whole backfill later.
+ * @param {Array} items
+ * @param {{retries?:number, backoffMs?:number, sleep?:(ms:number)=>Promise}} [opts]
  * @returns { written, batches }
  */
-export async function backfillCatalogue(items = []) {
+export async function backfillCatalogue(items = [], opts = {}) {
   if (!ready()) return { written: 0, batches: 0 };
+  const retries = Number.isFinite(opts.retries) ? opts.retries : 3;
+  const backoffMs = Number.isFinite(opts.backoffMs) ? opts.backoffMs : 500;
+  const sleep = opts.sleep || _sleep;
   const list = (items || []).filter((i) => i && i.id != null);
   let written = 0, batches = 0;
   for (let i = 0; i < list.length; i += BATCH_LIMIT) {
     const chunk = list.slice(i, i + BATCH_LIMIT);
-    const batch = fb.writeBatch(fb.db);
-    for (const it of chunk) batch.set(fb.doc(fb.db, "client_data", _lk, CATALOGUE_COLL, String(it.id)), it);
-    await batch.commit(); // let a failure propagate so the cutover halts and is retried
+    let lastErr = null, ok = false;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        const batch = fb.writeBatch(fb.db);
+        for (const it of chunk) batch.set(fb.doc(fb.db, "client_data", _lk, CATALOGUE_COLL, String(it.id)), it);
+        await batch.commit();
+        ok = true; break;
+      } catch (e) {
+        lastErr = e;
+        if (attempt < retries) await sleep(backoffMs * (attempt + 1));
+      }
+    }
+    if (!ok) throw lastErr || new Error("catalogue backfill batch failed");
     written += chunk.length; batches++;
   }
   return { written, batches };

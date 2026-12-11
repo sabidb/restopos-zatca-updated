@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mergeRecordsById, isRecordArrayKey, resolveKeyOnRestore, collapseKey } from "./syncMerge.js";
+import { mergeRecordsById, isRecordArrayKey, resolveKeyOnRestore, collapseKey, isLocalFirstArrayKey } from "./syncMerge.js";
 
 test("cloned-till collision: two DISTINCT sales sharing an id both survive", () => {
   // Two tills cloned from one device mint the same id for different sales. They
@@ -115,4 +115,46 @@ test("local wins when same-id records have equal or missing timestamps", () => {
   const local = [{ id: "sale-1", total: 120, date: "2026-11-27", time: "10:00" }];
   const cloud = [{ id: "sale-1", total: 100, date: "2026-11-27", time: "10:00" }];
   assert.equal(mergeRecordsById(local, cloud)[0].total, 120);
+});
+
+test("restopos_items is a local-first array key, not a record-union key", () => {
+  assert.ok(isLocalFirstArrayKey("restopos_items"));
+  assert.ok(!isRecordArrayKey("restopos_items"));
+  assert.ok(!isLocalFirstArrayKey("restopos_sales"));
+});
+
+test("catalogue restore: a stale/empty cloud blob never wipes a live local catalogue", () => {
+  // The reported bug: large (supermarket) catalogue can't blob-sync (>350KB), so
+  // the cloud blob is empty/stale. On every boot the restore must KEEP local.
+  const local = [{ id: "p1" }, { id: "p2" }, { id: "p3" }];
+  const emptyCloud = [];
+  const r = resolveKeyOnRestore("restopos_items", local, emptyCloud, null, "2026-12-11T00:00:00Z");
+  assert.equal(r.changed, false);
+  assert.deepEqual(r.value, local);
+
+  // Even a smaller NON-empty stale cloud blob must not shrink the live local list.
+  const staleCloud = [{ id: "p1" }];
+  const r2 = resolveKeyOnRestore("restopos_items", local, staleCloud, null, "2026-12-11T00:00:00Z");
+  assert.equal(r2.changed, false);
+  assert.equal(r2.value.length, 3);
+});
+
+test("catalogue restore: a fresh/empty device is still seeded from the cloud blob", () => {
+  const cloud = [{ id: "p1" }, { id: "p2" }];
+  const r = resolveKeyOnRestore("restopos_items", [], cloud, null, "2026-12-11T00:00:00Z");
+  assert.equal(r.changed, true);
+  assert.deepEqual(r.value, cloud);
+  // Nothing anywhere → no change.
+  const r2 = resolveKeyOnRestore("restopos_items", [], [], null, null);
+  assert.equal(r2.changed, false);
+  assert.deepEqual(r2.value, []);
+});
+
+test("catalogue restore: deleted products are NOT resurrected (no union)", () => {
+  // Union would bring p2 back from the cloud after the user deleted it locally.
+  const localAfterDelete = [{ id: "p1" }];
+  const cloudWithDeleted = [{ id: "p1" }, { id: "p2" }];
+  const r = resolveKeyOnRestore("restopos_items", localAfterDelete, cloudWithDeleted, null, "2026-12-11T00:00:00Z");
+  assert.equal(r.value.length, 1);
+  assert.equal(r.value[0].id, "p1");
 });

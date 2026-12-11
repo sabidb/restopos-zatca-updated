@@ -33,6 +33,33 @@ export function isRecordArrayKey(key) {
   return RECORD_ARRAY_KEYS.has(key) || /^restopos_sales_\d{4}-\d{2}$/.test(String(key || ""));
 }
 
+// ───────────────────────────────────────────────────────────────────
+// LOCAL-FIRST ARRAY KEYS — the product catalogue.
+//
+// The catalogue is authored locally and, for a large (supermarket) shop,
+// exceeds the 350 KB client_data blob cap, so sync.js REFUSES to blob-sync it.
+// That leaves a STALE or EMPTY `restopos_items` sitting in the cloud blob while
+// the full, live catalogue lives both in localStorage and in the per-product
+// `catalogue` subcollection (the real cross-device restore path).
+//
+// Treating `restopos_items` as an ordinary "cloud wins when newer" key wiped the
+// catalogue on every boot: the restore call passes localUpdatedAt=null, so local
+// always timestamp-loses, and the stale/empty blob overwrote a full local list —
+// the "products vanish after logout/restart, re-import every login" bug. A union
+// (like record keys) is also wrong here: it would resurrect intentionally deleted
+// products. So the catalogue is LOCAL-FIRST on restore — a cloud blob may SEED an
+// empty device but must never shrink or wipe a device that already holds products.
+// Genuine cross-device catalogue sync is handled separately by the no-shrink
+// subcollection pull in App.jsx.
+export const LOCAL_FIRST_ARRAY_KEYS = new Set([
+  "restopos_items",
+]);
+
+/** True for keys whose local array is authoritative and must never be shrunk by a restore. */
+export function isLocalFirstArrayKey(key) {
+  return LOCAL_FIRST_ARRAY_KEYS.has(key);
+}
+
 /** Epoch ms of a record's most recent edit. */
 export function recordEditTime(r) {
   const t = Date.parse(r?.syncUpdatedAt || r?.lastModifiedAt || r?.modifiedAt || r?.updatedAt || r?.createdAt || (r?.date ? r.date + " " + (r.time || "") : "") || "");
@@ -101,6 +128,16 @@ export function mergeRecordsById(localArr, cloudArr) {
  * null when nothing should change locally.
  */
 export function resolveKeyOnRestore(key, localParsed, cloudParsed, localUpdatedAt, cloudUpdatedAt) {
+  if (isLocalFirstArrayKey(key)) {
+    // Local-first catalogue: keep whatever this device already holds. Seed from
+    // the cloud blob ONLY when the device has no products yet, so a stale/empty
+    // blob can never shrink or wipe a live local catalogue.
+    const local = Array.isArray(localParsed) ? localParsed : [];
+    const cloud = Array.isArray(cloudParsed) ? cloudParsed : [];
+    if (local.length > 0) return { value: local, changed: false };
+    if (cloud.length > 0) return { value: cloud, changed: true };
+    return { value: local, changed: false };
+  }
   if (isRecordArrayKey(key)) {
     const merged = mergeRecordsById(localParsed, cloudParsed);
     const local = Array.isArray(localParsed) ? localParsed : [];
