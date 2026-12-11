@@ -1994,6 +1994,8 @@ function ClientLogin({license,onSuccess,onForgotPassword,onBack,onTryTrial}){
           <button onClick={handleLogin} disabled={loading} style={{width:"100%",marginTop:16,padding:13,background:loading?"#333":"linear-gradient(135deg,#1A6B4A,#134D36)",color:"#fff",border:"none",borderRadius:12,fontSize:15,fontWeight:800,cursor:loading?"not-allowed":"pointer",fontFamily:"inherit"}}>
             {loading?"Signing in…":"→ Sign In"}
           </button>
+          <a href="https://github.com/sabidb/restopos-desktop/releases/latest/download/RestoPOS-Setup.exe" download="RestoPOS-Setup.exe" target="_blank" rel="noopener noreferrer" style={{display:"flex",alignItems:"center",justifyContent:"center",gap:8,width:"100%",marginTop:14,padding:12,background:"rgba(240,165,0,0.12)",color:"#F0A500",border:"1px solid rgba(240,165,0,0.35)",borderRadius:10,fontSize:13,fontWeight:800,textDecoration:"none",cursor:"pointer",fontFamily:"inherit"}}>⬇️ Download latest Windows update</a>
+          <div style={{marginTop:6,textAlign:"center",fontSize:10,color:"rgba(255,255,255,0.35)"}}>Downloads the latest RestoPOS desktop installer. Your existing business data is stored separately.</div>
           <button onClick={onForgotPassword} style={{width:"100%",marginTop:10,padding:10,background:"transparent",color:"rgba(255,255,255,0.35)",border:"1px solid rgba(255,255,255,0.1)",borderRadius:10,fontSize:12,cursor:"pointer",fontFamily:"inherit"}}>
             🔑 Forgot password?
           </button>
@@ -2279,11 +2281,20 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.14.21";
+const APP_VERSION="v29.14.22";
 const APP_VERSION_FULL="RestoPOS v29.14.21 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
+  {
+    version:"v29.14.22",
+    date:"11 Dec 2026",
+    badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "⬇️ Added a direct Windows desktop installer download on the sign-in screen. The download points to the latest published installer release.",
+    ]
+  },
   {
     version:"v29.14.21",
     date:"11 Dec 2026",
