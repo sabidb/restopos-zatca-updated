@@ -121,6 +121,7 @@ test("failed product write remains in durable outbox and retries successfully", 
   assert.equal(await persistItem({ id: 44, name: "Rice" }), false);
   assert.equal((await getPendingCatalogueWrites()).length, 1);
   fb.setDoc = async (ref, data) => { fb._store.set(ref.__path, data); };
+  initCatalogueCloud({ ...fb, outbox });
   const result = await retryPendingCatalogueWrites("LK1");
   assert.deepEqual(result, { attempted: 1, succeeded: 1, remaining: 0 });
   assert.equal((await loadAllItems())[0].name, "Rice");
@@ -136,6 +137,7 @@ test("failed product deletion remains queued and is retried", async () => {
   assert.equal(await removeItem(55), false);
   assert.equal((await getPendingCatalogueWrites()).length, 1);
   fb.setDoc = async (ref, data) => { fb._store.set(ref.__path, data); };
+  initCatalogueCloud({ ...fb, outbox });
   const result = await retryPendingCatalogueWrites("LK1");
   assert.equal(result.remaining, 0);
   assert.equal((await loadAllItems()).length, 0);
