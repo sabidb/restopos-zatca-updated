@@ -1,3 +1,4 @@
+import { LS } from "./storage.js";
 // ═══════════════════════════════════════════════════════════════════
 // CLOUD SYNC ENGINE — debounced per-key backup into the client_data doc.
 // Extracted verbatim from App.jsx; logic unchanged. Firestore handles are
@@ -51,9 +52,55 @@ export function fitRecordsToBudget(records,budget){
 
 const _syncTimers={};
 const PENDING_SYNC_KEY="restopos_sync_pending_v1";
+const SYNC_QUEUE_DB="restopos-sync-queue", SYNC_QUEUE_STORE="pending";
 const _memoryQueue={};
-let _queueInitialized=false;
+let _queueInitialized=false,_queueDbPromise=null,_queuePersistChain=Promise.resolve();
 function queueId(licenseKey,key){return String(licenseKey)+"::"+String(key);}
+function openQueueDb(){
+  if(typeof indexedDB==="undefined")return Promise.reject(new Error("IndexedDB unavailable"));
+  if(_queueDbPromise)return _queueDbPromise;
+  _queueDbPromise=new Promise((resolve,reject)=>{
+    const req=indexedDB.open(SYNC_QUEUE_DB,1);
+    req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains(SYNC_QUEUE_STORE))req.result.createObjectStore(SYNC_QUEUE_STORE,{keyPath:"id"});};
+    req.onsuccess=()=>{const db=req.result;db.onversionchange=()=>{db.close();_queueDbPromise=null;};resolve(db);};
+    req.onerror=()=>{_queueDbPromise=null;reject(req.error||new Error("Sync queue database open failed"));};
+    req.onblocked=()=>{_queueDbPromise=null;reject(new Error("Sync queue database upgrade blocked"));};
+  });
+  return _queueDbPromise;
+}
+async function readQueueDb(){
+  const db=await openQueueDb();
+  return new Promise((resolve,reject)=>{
+    const tx=db.transaction(SYNC_QUEUE_STORE,"readonly"),req=tx.objectStore(SYNC_QUEUE_STORE).getAll();
+    req.onsuccess=()=>resolve(req.result||[]);req.onerror=()=>reject(req.error||new Error("Sync queue read failed"));
+  });
+}
+function persistQueueDb(queue){
+  _queuePersistChain=_queuePersistChain.then(async()=>{
+    const db=await openQueueDb();
+    await new Promise((resolve,reject)=>{
+      const tx=db.transaction(SYNC_QUEUE_STORE,"readwrite"),store=tx.objectStore(SYNC_QUEUE_STORE);
+      store.clear();
+      for(const [id,value] of Object.entries(queue||{}))store.put({id,...value});
+      tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error||new Error("Sync queue write failed"));tx.onabort=()=>reject(tx.error||new Error("Sync queue write aborted"));
+    });
+  });
+  return _queuePersistChain;
+}
+// Migrate the old localStorage queue and hydrate it before App starts.
+export async function hydratePendingSyncQueue(){
+  let durable={};
+  try{for(const entry of await readQueueDb()){if(entry?.id){const {id,...value}=entry;durable[id]=value;}}}
+  catch(e){console.warn("[Sync] IndexedDB queue unavailable; trying legacy storage:",e?.message||e);}
+  let legacy={};
+  try{legacy=JSON.parse(localStorage.getItem(PENDING_SYNC_KEY)||"{}")||{};}catch{}
+  const merged={...legacy,...durable};
+  Object.keys(_memoryQueue).forEach(k=>delete _memoryQueue[k]);
+  Object.assign(_memoryQueue,merged);_queueInitialized=true;
+  try{await persistQueueDb(merged);localStorage.removeItem(PENDING_SYNC_KEY);}
+  catch(e){try{localStorage.setItem(PENDING_SYNC_KEY,JSON.stringify(merged));}catch(err){console.error("[Sync] Could not persist pending queue:",err?.message||err);}}
+  return {count:Object.keys(merged).length};
+}
 function readQueue(){
   if(!_queueInitialized){
     let persisted={};try{persisted=JSON.parse(localStorage.getItem(PENDING_SYNC_KEY)||"{}")||{};}catch(_){persisted={};}
@@ -64,7 +111,9 @@ function readQueue(){
 function writeQueue(queue){
   Object.keys(_memoryQueue).forEach(k=>delete _memoryQueue[k]);
   Object.assign(_memoryQueue,queue||{});_queueInitialized=true;
-  try{localStorage.setItem(PENDING_SYNC_KEY,JSON.stringify(queue||{}));}catch(e){console.warn("[Sync] pending queue could not persist locally:",e?.message);}
+  const snapshot={..._memoryQueue};
+  persistQueueDb(snapshot).then(()=>{try{localStorage.removeItem(PENDING_SYNC_KEY);}catch{}})
+    .catch(e=>{try{localStorage.setItem(PENDING_SYNC_KEY,JSON.stringify(snapshot));}catch(err){console.error("[Sync] pending queue could not persist:",err?.message||err);}});
   try{if(typeof window!=="undefined")window.dispatchEvent(new Event("restopos-sync-status"));}catch(_){ }
   return true;
 }
@@ -120,9 +169,8 @@ export async function retryPendingSync(licenseKey){
   for(const q of queue){
     if(licenseKey&&q.licenseKey!==licenseKey)continue;
     if(q.blocked){skipped++;continue;}
-    let raw=null;try{raw=localStorage.getItem(q.key);}catch(_){}
-    if(raw==null){removeQueueEntry(q.licenseKey,q.key);continue;}
-    let value;try{value=JSON.parse(raw);}catch(e){updateQueueEntry(q.licenseKey,q.key,{lastError:"Local JSON is invalid",attempts:(q.attempts||0)+1});skipped++;continue;}
+    const value=LS.get(q.key);
+    if(value==null){removeQueueEntry(q.licenseKey,q.key);continue;}
     attempted++;
     await syncKeyToFirestore(q.licenseKey,q.key,value);
   }
