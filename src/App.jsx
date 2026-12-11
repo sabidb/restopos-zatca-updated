@@ -33,7 +33,7 @@ import { getDeviceInvoicePrefix, buildSaleInvoiceId, buildDraftInvoiceId, buildZ
 import { nextCellId as _gridNextCellId } from "./lib/gridNav.js";
 import { resolveKeyOnRestore as _resolveKeyOnRestore } from "./lib/syncMerge.js";
 import { initDeviceRegistry, claimDevicePrefix, isDeviceRegistryReady, newOwnerNonce } from "./lib/deviceRegistry.js";
-import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, backfillCatalogue } from "./lib/catalogueCloud.js";
+import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, backfillCatalogue, retryPendingCatalogueWrites, getPendingCatalogueWrites, getCatalogueIdSets, purgeOldTombstones } from "./lib/catalogueCloud.js";
 import { catalogueSubEnabled, setCatalogueSubEnabled, CATALOGUE_FLAG_KEY } from "./lib/catalogueFlag.js";
 import { markBackupPending as markCatalogueBackupPending, readBackupPending as readCatalogueBackupPending, clearBackupPending as clearCatalogueBackupPending, backupDecision as catalogueBackupDecision } from "./lib/catalogueBackup.js";
 import { initPurchaseStore, setPurchaseInvoicesLocal, loadPurchaseInvoices, flushPurchaseSync, subscribePurchaseChanges, getPurchaseRevision } from "./lib/purchaseStore.js";
