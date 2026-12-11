@@ -33,7 +33,7 @@ import { getDeviceInvoicePrefix, buildSaleInvoiceId, buildDraftInvoiceId, buildZ
 import { nextCellId as _gridNextCellId } from "./lib/gridNav.js";
 import { resolveKeyOnRestore as _resolveKeyOnRestore } from "./lib/syncMerge.js";
 import { initDeviceRegistry, claimDevicePrefix, isDeviceRegistryReady, newOwnerNonce } from "./lib/deviceRegistry.js";
-import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, backfillCatalogue } from "./lib/catalogueCloud.js";
+import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, backfillCatalogue, retryPendingCatalogueWrites } from "./lib/catalogueCloud.js";
 import { catalogueSubEnabled, setCatalogueSubEnabled, CATALOGUE_FLAG_KEY } from "./lib/catalogueFlag.js";
 import { initPurchaseStore, setPurchaseInvoicesLocal, loadPurchaseInvoices, flushPurchaseSync, subscribePurchaseChanges, getPurchaseRevision } from "./lib/purchaseStore.js";
 import { initPOStore, setPurchaseOrdersLocal, loadPurchaseOrders } from "./lib/poStore.js";
@@ -17996,11 +17996,13 @@ export default function App(){
     // Durable local queue: retry cloud keys on reconnect, app startup and the
     // periodic safety tick. Failed writes remain queued across browser reloads.
     if(lic)retryPendingSync(lic).catch(e=>console.warn("[Sync] retry queue:",e?.message));
+    if(lic)retryPendingCatalogueWrites(lic).catch(e=>console.warn("[Catalogue] retry queue:",e?.message));
     // 1. Trigger when connection just came back
     if(justCameOnline){
       flushPendingInvoices();
       flushPurchaseSync().catch(()=>{});   // retry unsynced purchase bills too (AUD-03)
       if(lic)retryPendingSync(lic).catch(e=>console.warn("[Sync] reconnect retry:",e?.message));
+      if(lic)retryPendingCatalogueWrites(lic).catch(e=>console.warn("[Catalogue] reconnect retry:",e?.message));
     }
 
     // 2. Also trigger on mount (in case app starts online with pending invoices)
@@ -18012,6 +18014,7 @@ export default function App(){
       if(navigator.onLine){
         flushPendingInvoices();flushPurchaseSync().catch(()=>{});
         if(lic)retryPendingSync(lic).catch(e=>console.warn("[Sync] periodic retry:",e?.message));
+        if(lic)retryPendingCatalogueWrites(lic).catch(e=>console.warn("[Catalogue] periodic retry:",e?.message));
       }
     },120000);
 
