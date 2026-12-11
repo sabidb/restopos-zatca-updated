@@ -191,7 +191,8 @@ export async function getPendingCatalogueWrites(licenseKey = _lk) {
 }
 
 export async function loadAllItems() {
-  if (!ready()) throw new Error("Catalogue cloud is not initialized");
+  if (!_lk) return []; // No tenant selected yet is a safe empty state, not a cloud failure.
+  if (!fb || !fb.db) throw new Error("Catalogue cloud is not initialized");
   try {
     const snap = await fb.getDocs(fb.collection(fb.db, "client_data", _lk, CATALOGUE_COLL));
     const out = [];
