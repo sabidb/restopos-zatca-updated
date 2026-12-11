@@ -1754,9 +1754,11 @@ function ClientLogin({license,onSuccess,onForgotPassword,onBack,onTryTrial}){
         deviceId:getDeviceId(),deviceLabel:getDeviceLabel()}),20000,"login verify");
       const result=res.data;
       if(result?.deviceStatus==="pending")return false; // still waiting; keep polling
-      if(result?.token){
-        try{await signInWithCustomToken(auth,result.token);}
-        catch(authErr){console.warn("[Login] token sign-in after approval failed (non-fatal):",authErr.message);}
+      if(!result?.token)return false;
+      try{await signInWithCustomToken(auth,result.token);}
+      catch(authErr){
+        console.error("[Login] token sign-in after approval failed:",authErr.message);
+        return false;
       }
       const local=await makeLocalCreds(enteredUser,password,{approved:true,active:true});
       LS.set("restopos_client_creds",{...local});
@@ -1882,11 +1884,18 @@ function ClientLogin({license,onSuccess,onForgotPassword,onBack,onTryTrial}){
             clearFailedAttempts();
             setWaitingApproval(true);setLoading(false);return;
           }
-          // ✅ Server verified everything — sign in with the issued custom token.
+          // ✅ Server verified everything — require Firebase Auth to accept the
+          // custom token before saving local approved credentials or entering POS.
+          if(!result?.token){
+            setError("The server verified this account but did not issue a secure session. Please retry or contact support.");
+            setLoading(false);diagnosed=true;return;
+          }
           try{
-            await signInWithCustomToken(auth,result.token);
+            await withTimeout(signInWithCustomToken(auth,result.token),15000,"secure session sign-in");
           }catch(authErr){
-            console.warn("[Login] signInWithCustomToken failed (non-fatal):",authErr.message);
+            console.error("[Login] secure session sign-in failed:",authErr.message);
+            setError("Your credentials were accepted, but the secure session could not be established. Check the connection and try again. (technical: "+authErr.message+")");
+            setLoading(false);diagnosed=true;return;
           }
           // Store a device-local offline verifier (never the server hash). We
           // only reach this line once the server has issued a token, which means
@@ -2282,7 +2291,7 @@ function getDeviceInfo(){
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
 const APP_VERSION="v29.14.22";
-const APP_VERSION_FULL="RestoPOS v29.14.21 · ZATCA Phase 2";
+const APP_VERSION_FULL="RestoPOS v29.14.22 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
@@ -2293,6 +2302,9 @@ const CHANGELOG=[
     badgeColor:"#10b981",
     notes:[
       "⬇️ Added a direct Windows desktop installer download on the sign-in screen. The download points to the latest published installer release.",
+      "🗃️ Product changes are now saved on this till first, then sent to the cloud — so edits, new items and deletions remain queued if the connection drops. Pending changes retry automatically and appear in the cloud-health banner.",
+      "♻️ Product deletions are recoverable for 90 days, and stale tills cannot overwrite newer cloud products.",
+      "✅ Manual cloud backup now verifies catalogue contents and pending writes before reporting success.",
     ]
   },
   {
@@ -14915,22 +14927,31 @@ function InvoiceEnhancements({sales,items,license,company}){
 // means the cloud copy is pending or failed and retries will continue.
 function SyncFailureNotice(){
   const [status,setStatus]=useState(()=>getSyncStatus());
+  const [cataloguePending,setCataloguePending]=useState(0);
   useEffect(()=>{
-    const refresh=()=>setStatus(getSyncStatus());
+    let alive=true;
+    const refresh=()=>{
+      setStatus(getSyncStatus());
+      const lic=LS.get("restopos_license_v2")?.licenseKey;
+      if(lic)getPendingCatalogueWrites(lic).then(q=>{if(alive)setCataloguePending(q.length);}).catch(()=>{if(alive)setCataloguePending(-1);});
+    };
     refresh();
     const id=setInterval(refresh,5000);
     window.addEventListener("online",refresh);
     window.addEventListener("restopos-sync-status",refresh);
-    return()=>{clearInterval(id);window.removeEventListener("online",refresh);window.removeEventListener("restopos-sync-status",refresh);};
+    window.addEventListener("restopos-catalogue-outbox-status",refresh);
+    return()=>{alive=false;clearInterval(id);window.removeEventListener("online",refresh);window.removeEventListener("restopos-sync-status",refresh);window.removeEventListener("restopos-catalogue-outbox-status",refresh);};
   },[]);
   const bad=Object.values(status||{}).filter(s=>s&&s.ok!==true);
-  if(!bad.length)return null;
+  if(!bad.length&&!cataloguePending)return null;
   const names=bad.map(s=>s.key).filter(Boolean).slice(0,5).join(", ");
   const detail=bad.find(s=>s.message)?.message;
   return <div role="alert" style={{padding:"8px 12px",background:"#fff1df",borderBottom:"1px solid #d97706",color:"#7c2d12",fontSize:11.5,fontWeight:700,display:"flex",flexWrap:"wrap",gap:6,alignItems:"center"}}>
-    <span>⚠ Cloud backup pending/failed ({bad.length})</span>
+    {bad.length>0&&<span>⚠ Cloud backup pending/failed ({bad.length})</span>}
     {names&&<span style={{fontWeight:600}}>· {names}</span>}
-    <span style={{fontWeight:500}}>· Sales are saved locally; automatic retry is active.</span>
+    {cataloguePending>0&&<span>· {cataloguePending} product change(s) awaiting cloud confirmation</span>}
+    {cataloguePending<0&&<span>· Product sync status unavailable — check this till's storage</span>}
+    <span style={{fontWeight:500}}>· Automatic retry is active; do not clear browser data while changes are pending.</span>
     {detail&&<span style={{fontWeight:500,opacity:.85}}>· {detail}</span>}
   </div>;
 }
@@ -14955,20 +14976,31 @@ function CloudSyncStatus(){
       // and never restores onto another till. Push every product into the
       // per-product catalogue subcollection and switch this licence to
       // subcollection mode, so "Sync Now" reliably backs up the full catalogue.
-      try{
-        const localItems=LS.get("restopos_items")||[];
-        setCatalogueLicense(lic);
-        await backfillCatalogue(localItems);
-        setCatalogueSubEnabled(true);
-        catalogueCount=localItems.length;
-      }catch(e){console.warn("[Catalogue] sync backfill failed:",e.message);}
+      const localItems=LS.get("restopos_items")||[];
+      setCatalogueLicense(lic);
+      await backfillCatalogue(localItems);
+      await retryPendingCatalogueWrites(lic);
+      const {liveIds,deletedIds}=await getCatalogueIdSets(lic);
+      // A product deleted on another till is tombstoned in the cloud, so it is
+      // intentionally absent from the live set. Treat a tombstoned id as
+      // accounted-for, otherwise the backup would cry wolf for stale local rows.
+      const missing=localItems.filter(item=>item&&item.id!=null&&!liveIds.has(String(item.id))&&!deletedIds.has(String(item.id)));
+      if(missing.length)throw new Error(`${missing.length} local product(s) are not confirmed in the cloud catalogue`);
+      setCatalogueSubEnabled(true);
+      catalogueCount=liveIds.size;
+      const failedKeys=SYNC_KEYS.filter(key=>key!=="restopos_items"&&localStorage.getItem(key)&&getSyncStatus()[key]?.ok!==true);
+      if(failedKeys.length)throw new Error("Some cloud data is still pending: "+failedKeys.join(", "));
       const now=new Date().toLocaleString("en-SA");
       localStorage.setItem("restopos_last_cloud_sync",now);setLastSync(now);
-    }catch(e){}
+    }catch(e){
+      setSyncing(false);
+      alert("⚠️ Backup is not fully confirmed. Keep this computer and its browser data intact.\n\n"+(e?.message||"Cloud sync failed")+". Retry when the connection is stable.");
+      return;
+    }
     setSyncing(false);
     const now2=new Date().toLocaleString("en-SA");
     localStorage.setItem("restopos_last_cloud_sync",now2);setLastSync(now2);
-    alert(`✅ All data synced to cloud successfully!${catalogueCount?`\n${catalogueCount} products backed up — they will now restore on your other devices.`:""}`);
+    alert(`✅ Cloud backup verified — ${catalogueCount} products are present in the cloud catalogue.`);
   }
   async function restoreNow(){
     const lic=LS.get("restopos_license_v2")?.licenseKey;if(!lic)return;
@@ -18008,11 +18040,24 @@ export default function App(){
     // Durable local queue: retry cloud keys on reconnect, app startup and the
     // periodic safety tick. Failed writes remain queued across browser reloads.
     if(lic)retryPendingSync(lic).catch(e=>console.warn("[Sync] retry queue:",e?.message));
+    if(lic)retryPendingCatalogueWrites(lic).catch(e=>console.warn("[Catalogue] retry queue:",e?.message));
+    // Cap tombstone read cost: purge deletes older than the recovery window, at
+    // most once per 24h across the app so it never competes with normal sync.
+    if(lic&&typeof navigator!=="undefined"&&navigator.onLine!==false){
+      try{
+        const last=Number(localStorage.getItem("restopos_tombstone_purge_at")||0);
+        if(Date.now()-last>86400000){
+          localStorage.setItem("restopos_tombstone_purge_at",String(Date.now()));
+          purgeOldTombstones(lic).catch(e=>console.warn("[Catalogue] tombstone purge:",e?.message));
+        }
+      }catch(_){}
+    }
     // 1. Trigger when connection just came back
     if(justCameOnline){
       flushPendingInvoices();
       flushPurchaseSync().catch(()=>{});   // retry unsynced purchase bills too (AUD-03)
       if(lic)retryPendingSync(lic).catch(e=>console.warn("[Sync] reconnect retry:",e?.message));
+      if(lic)retryPendingCatalogueWrites(lic).catch(e=>console.warn("[Catalogue] reconnect retry:",e?.message));
     }
 
     // 2. Also trigger on mount (in case app starts online with pending invoices)
@@ -18024,6 +18069,7 @@ export default function App(){
       if(navigator.onLine){
         flushPendingInvoices();flushPurchaseSync().catch(()=>{});
         if(lic)retryPendingSync(lic).catch(e=>console.warn("[Sync] periodic retry:",e?.message));
+        if(lic)retryPendingCatalogueWrites(lic).catch(e=>console.warn("[Catalogue] periodic retry:",e?.message));
       }
     },120000);
 
