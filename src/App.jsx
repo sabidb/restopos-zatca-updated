@@ -14961,20 +14961,29 @@ function CloudSyncStatus(){
       // and never restores onto another till. Push every product into the
       // per-product catalogue subcollection and switch this licence to
       // subcollection mode, so "Sync Now" reliably backs up the full catalogue.
-      try{
-        const localItems=LS.get("restopos_items")||[];
-        setCatalogueLicense(lic);
-        await backfillCatalogue(localItems);
-        setCatalogueSubEnabled(true);
-        catalogueCount=localItems.length;
-      }catch(e){console.warn("[Catalogue] sync backfill failed:",e.message);}
+      const localItems=LS.get("restopos_items")||[];
+      setCatalogueLicense(lic);
+      await backfillCatalogue(localItems);
+      await retryPendingCatalogueWrites(lic);
+      const cloudItems=await loadCatalogueCloud();
+      const cloudIds=new Set(cloudItems.map(item=>String(item.id)));
+      const missing=localItems.filter(item=>item&&item.id!=null&&!cloudIds.has(String(item.id)));
+      if(missing.length)throw new Error(`${missing.length} local product(s) are not confirmed in the cloud catalogue`);
+      setCatalogueSubEnabled(true);
+      catalogueCount=cloudItems.length;
+      const failedKeys=SYNC_KEYS.filter(key=>key!=="restopos_items"&&localStorage.getItem(key)&&getSyncStatus()[key]?.ok!==true);
+      if(failedKeys.length)throw new Error("Some cloud data is still pending: "+failedKeys.join(", "));
       const now=new Date().toLocaleString("en-SA");
       localStorage.setItem("restopos_last_cloud_sync",now);setLastSync(now);
-    }catch(e){}
+    }catch(e){
+      setSyncing(false);
+      alert("⚠️ Backup is not fully confirmed. Keep this computer and its browser data intact.\n\n"+(e?.message||"Cloud sync failed")+". Retry when the connection is stable.");
+      return;
+    }
     setSyncing(false);
     const now2=new Date().toLocaleString("en-SA");
     localStorage.setItem("restopos_last_cloud_sync",now2);setLastSync(now2);
-    alert(`✅ All data synced to cloud successfully!${catalogueCount?`\n${catalogueCount} products backed up — they will now restore on your other devices.`:""}`);
+    alert(`✅ Cloud backup verified — ${catalogueCount} products are present in the cloud catalogue.`);
   }
   async function restoreNow(){
     const lic=LS.get("restopos_license_v2")?.licenseKey;if(!lic)return;
