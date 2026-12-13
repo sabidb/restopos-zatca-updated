@@ -14,6 +14,7 @@ export const IMPORT_FIELDS = [
   { key: "price",    label: "Selling price",          required: true,  aliases: ["price", "sell price", "selling price", "sale price", "retail", "retail price", "mrp", "unit price"] },
   { key: "cost",     label: "Cost",                   required: false, aliases: ["cost", "purchase price", "buy price", "cost price", "buying price", "wholesale"] },
   { key: "barcode",  label: "Barcode",                required: false, aliases: ["barcode", "bar code", "ean", "ean13", "upc", "sku", "code", "item code"] },
+  { key: "unit",     label: "Unit (piece/box)",       required: false, aliases: ["unit", "uom", "unit type", "unit name", "pack", "pack type", "packaging", "وحدة", "الوحدة", "نوع الوحدة"] },
 ];
 
 export const norm = (s) =>

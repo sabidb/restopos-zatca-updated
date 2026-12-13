@@ -108,7 +108,7 @@ export default function ImportWizard({ items = [], categories = [], onApply, onC
           const nmAr = (r.namear || r.nameAr || "").trim();
           const nm = (r.name || "").trim() || nmAr; // name in either language is fine
           const { primary, extra } = parseBarcodeInput(r.barcode || ""); // a cell may hold several codes
-          newItems.push({ id: Date.now() + Math.random(), itemId: r.itemId || "", name: nm, nameAr: nmAr, category: r.category || cat0, price: parseFloat(r.price) || 0, cost: parseFloat(r.cost || 0) || 0, stock: 0, active: true, barcode: primary, ...(extra.length ? { barcodes: extra } : {}) });
+          newItems.push({ id: Date.now() + Math.random(), itemId: r.itemId || "", name: nm, nameAr: nmAr, category: r.category || cat0, price: parseFloat(r.price) || 0, cost: parseFloat(r.cost || 0) || 0, stock: 0, active: true, barcode: primary, ...(extra.length ? { barcodes: extra } : {}), ...((r.unit || "").trim() ? { unit: r.unit.trim() } : {}) });
         } else {
           updatedById.set(w.e.existing.id, mergeUpdate(w.e.existing, r));
         }

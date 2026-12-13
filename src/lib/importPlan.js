@@ -117,6 +117,7 @@ export function mergeUpdate(existing, row) {
     price: num(row.price, existing.price),
     cost: num(row.cost, existing.cost),
     itemId: str(row.itemId, existing.itemId),
+    unit: str(row.unit, existing.unit),
     // deliberately NOT touched: stock, id, active
   };
   // A provided barcode cell defines the item's codes; a blank cell changes neither.
