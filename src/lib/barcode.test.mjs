@@ -1,7 +1,7 @@
 // Golden tests for src/lib/barcode.js — run with: npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { normCode, productBarcodes, matchesBarcode, findByBarcode, findAllByBarcode, matchesItemId, findByScan, findAllByScan, parseBarcodeInput } from "./barcode.js";
+import { normCode, productBarcodes, matchesBarcode, findByBarcode, findAllByBarcode, matchesItemId, findByScan, findAllByScan, parseBarcodeInput, barcodeOwners, conflictingBarcodes } from "./barcode.js";
 
 const items = [
   { id: 1, name: "Pepsi Can", barcode: "6281000", barcodes: ["12345678", "6281000"] },
@@ -87,4 +87,53 @@ test("findAllByScan returns every product matching the code by barcode or itemId
   assert.deepEqual(findAllByScan(scanItems, "A-100").map((i) => i.id), [1]);
   assert.deepEqual(findAllByScan(scanItems, "7000000").map((i) => i.id), [4]);
   assert.deepEqual(findAllByScan(scanItems, "").map((i) => i.id), []);
+});
+
+// ── Cross-wired barcode guard + detector (piece-vs-box problem) ──────────────
+const unitRows = [
+  { id: 1, name: "Cake Bar", barcode: "BOX-CODE", barcodes: ["PCS-CODE"], price: 9.5 }, // box wrongly carries the piece code
+  { id: 2, name: "Cake Bar", barcode: "PCS-CODE", price: 0.87 },                         // piece row, same code
+  { id: 3, name: "Water", barcode: "WATER-1", price: 1 },
+  { id: 4, name: "Old Milk", barcode: "WATER-1", price: 2, active: false },              // inactive clash
+];
+
+test("barcodeOwners flags codes that belong to a different product", () => {
+  // Assigning PCS-CODE to the piece row (id 2) clashes with the box row (id 1).
+  const clash = barcodeOwners(unitRows, ["PCS-CODE"], 2);
+  assert.equal(clash.length, 1);
+  assert.equal(clash[0].code, "PCS-CODE");
+  assert.equal(clash[0].owner.id, 1);
+});
+
+test("barcodeOwners excludes the product's own id (re-saving is never a clash)", () => {
+  // The box (id 1) re-saving its own two codes: BOX-CODE is only its own; PCS-CODE
+  // is also on id 2, so that one is still reported.
+  const clash = barcodeOwners(unitRows, ["BOX-CODE", "PCS-CODE"], 1).map((c) => c.code);
+  assert.deepEqual(clash, ["PCS-CODE"]);
+});
+
+test("barcodeOwners: new product (selfId null) sees all existing owners; empty/blank → none", () => {
+  assert.equal(barcodeOwners(unitRows, ["WATER-1"], null)[0].owner.id, 3); // first active/any owner
+  assert.deepEqual(barcodeOwners(unitRows, [], null), []);
+  assert.deepEqual(barcodeOwners(unitRows, ["", "  "], null), []);
+  assert.deepEqual(barcodeOwners(unitRows, ["UNIQUE"], null), []);
+});
+
+test("barcodeOwners can ignore inactive owners", () => {
+  assert.deepEqual(barcodeOwners([unitRows[3]], ["WATER-1"], null, { includeInactive: false }), []);
+  assert.equal(barcodeOwners([unitRows[3]], ["WATER-1"], null).length, 1); // default counts inactive
+});
+
+test("conflictingBarcodes finds every code shared by 2+ products, sorted by code", () => {
+  const clashes = conflictingBarcodes(unitRows);
+  assert.deepEqual(clashes.map((c) => c.code), ["PCS-CODE", "WATER-1"]);
+  assert.deepEqual(clashes[0].items.map((i) => i.id), [1, 2]); // PCS-CODE on box + piece
+  assert.deepEqual(clashes[1].items.map((i) => i.id), [3, 4]); // WATER-1 on active + inactive
+});
+
+test("conflictingBarcodes: includeInactive:false ignores inactive-only clashes; clean catalogue → []", () => {
+  const clashes = conflictingBarcodes(unitRows, { includeInactive: false }).map((c) => c.code);
+  assert.deepEqual(clashes, ["PCS-CODE"]); // WATER-1 clash was with an inactive row, now ignored
+  assert.deepEqual(conflictingBarcodes([{ id: 1, barcode: "A" }, { id: 2, barcode: "B" }]), []);
+  assert.deepEqual(conflictingBarcodes([]), []);
 });

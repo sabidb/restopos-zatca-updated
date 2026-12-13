@@ -23,7 +23,7 @@ import { TAX_CATEGORIES, TAX_CATEGORY_CODES, normTaxCategory, productVatRate, pr
 // Standard ⇒ cart/payment/invoice VAT and ZATCA XML are byte-identical to today.
 // Must be validated in ZATCA's simulation env before a tenant enables it.
 function taxCatsEnabled(){ try{ return bizFeature("taxCategories") && LS.get("restopos_tax_categories_enabled")===true; }catch(e){ return false; } }
-import { findByBarcode, findAllByBarcode, findByScan, findAllByScan, productBarcodes, parseBarcodeInput } from "./lib/barcode.js";
+import { findByBarcode, findAllByBarcode, findByScan, findAllByScan, productBarcodes, parseBarcodeInput, barcodeOwners, conflictingBarcodes } from "./lib/barcode.js";
 import { discountManual, discountPromo, totalAfterDiscount, cashChange, isCashShort, splitDiff, splitValid, paymentReady } from "./lib/checkout.js";
 import ImportWizard from "./components/ImportWizard.jsx";
 import { TODAY } from "./lib/date.js";
@@ -9579,7 +9579,20 @@ function Create({items,setItems,promos,setPromos,lang="en",onRecoverCatalogue}){
     setBulkTx({running:false,done,total:targets.length,filled,failed});
   }
   function openBarcodeModal(it){setBarcodeItem(it);setBarcodeInput(productBarcodes(it).join(", "));setShowBarcodeModal(true);setTimeout(()=>barcodeRef.current?.focus(),100);}
-  function saveBarcode(){const {primary,extra}=parseBarcodeInput(barcodeInput);setItems(prev=>prev.map(i=>i.id===barcodeItem.id?{...i,barcode:primary,barcodes:extra}:i));setShowBarcodeModal(false);alert("Barcode saved!");}
+  function saveBarcode(){
+    const {primary,extra}=parseBarcodeInput(barcodeInput);
+    // Guard: a physical barcode must belong to exactly ONE product, so the scan
+    // till can tell items apart (a piece and a box of the same product are two
+    // products with two DIFFERENT codes). Block assigning a code that already
+    // belongs to another product — that is what makes "scan the piece, box comes
+    // up" happen. The user may override knowingly, but the safe default is cancel.
+    const clashes=barcodeOwners(items,[primary,...extra],barcodeItem.id);
+    if(clashes.length){
+      const lines=clashes.map(c=>`• ${c.code} → already on “${c.owner.name||"(unnamed)"}”${c.owner.price!=null?` (${_t("price")} ${Number(c.owner.price).toFixed(2)})`:""}`).join("\n");
+      if(!window.confirm(`⚠️ ${_t("These barcodes already belong to another product")}:\n\n${lines}\n\n${_t("A barcode can only be on one product. If this is a different unit (e.g. box vs piece), give it its OWN barcode instead. Save anyway?")}`)) return;
+    }
+    setItems(prev=>prev.map(i=>i.id===barcodeItem.id?{...i,barcode:primary,barcodes:extra}:i));setShowBarcodeModal(false);alert("Barcode saved!");
+  }
   function openPromoModal(p=null){setEditPromo(p);setPromoForm(p?{...p}:{...blankPromo});setShowPromoModal(true);}
   function savePromo(){if(!promoForm.code||!promoForm.value)return alert("Code and value required");const promo={...promoForm,value:parseFloat(promoForm.value),minOrder:parseFloat(promoForm.minOrder||0),id:editPromo?editPromo.id:Date.now()};setPromos(prev=>editPromo?prev.map(p=>p.id===editPromo.id?promo:p):[...prev,promo]);setShowPromoModal(false);}
 
@@ -9615,6 +9628,28 @@ function Create({items,setItems,promos,setPromos,lang="en",onRecoverCatalogue}){
     if(!window.confirm(`${_t("Delete")} ${remove.size} ${_t("duplicate item(s), keeping one copy of each? This cannot be undone.")}`))return;
     setItems(prev=>prev.filter(i=>!remove.has(i.id)));
     setShowDupes(false);
+  }
+
+  // ── Cross-wired barcodes: one code on 2+ products (the piece-vs-box bug) ──────
+  // A physical barcode must resolve to ONE product (one price). When the same code
+  // sits on more than one product — e.g. a piece's barcode left on the box row — the
+  // scan till can't tell them apart and sells whichever it finds first. List every
+  // such clash so it can be repaired: keep each code on the product it belongs to,
+  // and strip it from the others (each unit then scans to its own price).
+  const [showConflicts,setShowConflicts]=useState(false);
+  const conflictGroups=useMemo(()=>conflictingBarcodes(items),[items]);
+  function stripCodeFromItem(id,code){
+    setItems(prev=>prev.map(i=>{
+      if(i.id!==id)return i;
+      const keptPrimary=String(i.barcode||"").trim()===code?"":(i.barcode||"");
+      const keptExtra=(Array.isArray(i.barcodes)?i.barcodes:[]).filter(b=>String(b||"").trim()!==code);
+      // If the primary was removed but extras remain, promote the first extra to primary.
+      let barcode=keptPrimary, barcodes=keptExtra;
+      if(!barcode&&barcodes.length){barcode=barcodes[0];barcodes=barcodes.slice(1);}
+      const next={...i,barcode};
+      if(barcodes.length)next.barcodes=barcodes; else delete next.barcodes;
+      return next;
+    }));
   }
 
   return(<div>
@@ -9708,8 +9743,38 @@ function Create({items,setItems,promos,setPromos,lang="en",onRecoverCatalogue}){
           </div>
         </div>}
     </Modal>}
+    {showConflicts&&<Modal title={"🔀 "+_t("Barcode Conflicts")} onClose={()=>setShowConflicts(false)} width={640}>
+      {conflictGroups.length===0
+        ?<div style={{padding:"26px 8px",textAlign:"center",color:C.textMid,fontSize:14}}>✅ {_t("No barcode conflicts — every barcode belongs to one product.")}</div>
+        :<div>
+          <div style={{fontSize:12.5,color:C.textMid,marginBottom:12,lineHeight:1.6}}>
+            {conflictGroups.length} {_t("barcode(s) shared by more than one product.")} {_t("A barcode must point to ONE product so it scans to the right price. For each code below, keep it on the product it really belongs to and remove it from the others (e.g. keep the box code on the box, the piece code on the piece).")}
+          </div>
+          <div style={{display:"flex",flexDirection:"column",gap:12,maxHeight:"50vh",overflowY:"auto"}}>
+            {conflictGroups.map((g,gi)=>(
+              <div key={gi} style={{border:`1px solid ${C.danger}`,borderRadius:10,padding:"10px 12px",background:C.dangerLight||C.bg}}>
+                <div style={{fontSize:12,color:C.textMid,marginBottom:8}}>{_t("Code")}: <span style={{fontFamily:"monospace",fontWeight:800,color:C.text}}>{g.code}</span> · {_t("on")} {g.items.length} {_t("products")}</div>
+                <div style={{display:"flex",flexDirection:"column",gap:5}}>
+                  {g.items.map(it=>(
+                    <div key={it.id} style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:8,padding:"6px 8px",borderRadius:7,background:"#fff",border:`1px solid ${C.border}`}}>
+                      <span style={{fontSize:12,color:C.text}}>
+                        <strong>{it.name||it.nameAr||"—"}</strong>
+                        <span style={{color:C.textMid}}> · {_t("Price")}: {fmtSAR(it.price)}{it.category?` · ${it.category}`:""}{it.active===false?` · ${_t("Off")}`:""}</span>
+                      </span>
+                      <Btn size="sm" variant="outline" onClick={()=>stripCodeFromItem(it.id,g.code)} title={_t("Remove this code from this product")}>✂️ {_t("Remove code here")}</Btn>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+          <div style={{display:"flex",gap:10,marginTop:16}}>
+            <Btn variant="ghost" onClick={()=>setShowConflicts(false)} style={{flex:1}}>{_t("Close")}</Btn>
+          </div>
+        </div>}
+    </Modal>}
     <div style={{display:"flex",gap:8,marginBottom:20}}>{[[`items`,`🍔 ${_t("Items")}`],[`categories`,`📂 ${_t("Categories")}`],[`promos`,`🏷️ ${_t("Promo Codes")}`]].map(([id,label])=><button key={id} onClick={()=>setTab(id)} style={{padding:"8px 16px",borderRadius:8,border:`1.5px solid ${tab===id?C.primary:C.border}`,background:tab===id?C.primaryLight:"#fff",color:tab===id?C.primary:C.textMid,fontFamily:"inherit",fontSize:13,fontWeight:600,cursor:"pointer"}}>{label}</button>)}</div>
-    {tab==="items"&&<Card><div style={{display:"flex",justifyContent:"space-between",marginBottom:16,gap:8,flexWrap:"wrap"}}><div style={{fontSize:15,fontWeight:700}}>{_t("Menu Items")} ({filteredItems.length}{filteredItems.length!==items.length?`/${items.length}`:""})</div><div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>{bulkTx&&(bulkTx.running?<span style={{fontSize:11,color:C.textMid,fontWeight:600}}>🌐 {bulkTx.done}/{bulkTx.total}…</span>:<span style={{fontSize:11,color:C.success,fontWeight:600}}>✓ {bulkTx.filled} filled{bulkTx.failed?` · ${bulkTx.failed} failed`:""}</span>)}<Btn size="sm" variant="outline" onClick={runBulkTranslate} disabled={!!(bulkTx&&bulkTx.running)} title="Fill missing English/Arabic names automatically">🌐 {_t("Translate")}</Btn><Btn size="sm" variant="outline" onClick={()=>setShowImport(true)}>📥 {_t("Import")}</Btn>{onRecoverCatalogue&&<Btn size="sm" variant="outline" onClick={onRecoverCatalogue} title={_t("Missing products? Reload the full catalogue from the cloud.")}>☁️ {_t("Recover")}</Btn>}{dupRemovable>0&&<Btn size="sm" variant="outline" onClick={()=>setShowDupes(true)} title={_t("Find and remove duplicate products (same name, barcode & price)")}>🧹 {_t("Duplicates")} ({dupRemovable})</Btn>}<Btn size="sm" onClick={()=>openItemModal()}>+ {_t("New")}</Btn></div></div>
+    {tab==="items"&&<Card><div style={{display:"flex",justifyContent:"space-between",marginBottom:16,gap:8,flexWrap:"wrap"}}><div style={{fontSize:15,fontWeight:700}}>{_t("Menu Items")} ({filteredItems.length}{filteredItems.length!==items.length?`/${items.length}`:""})</div><div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>{bulkTx&&(bulkTx.running?<span style={{fontSize:11,color:C.textMid,fontWeight:600}}>🌐 {bulkTx.done}/{bulkTx.total}…</span>:<span style={{fontSize:11,color:C.success,fontWeight:600}}>✓ {bulkTx.filled} filled{bulkTx.failed?` · ${bulkTx.failed} failed`:""}</span>)}<Btn size="sm" variant="outline" onClick={runBulkTranslate} disabled={!!(bulkTx&&bulkTx.running)} title="Fill missing English/Arabic names automatically">🌐 {_t("Translate")}</Btn><Btn size="sm" variant="outline" onClick={()=>setShowImport(true)}>📥 {_t("Import")}</Btn>{onRecoverCatalogue&&<Btn size="sm" variant="outline" onClick={onRecoverCatalogue} title={_t("Missing products? Reload the full catalogue from the cloud.")}>☁️ {_t("Recover")}</Btn>}{dupRemovable>0&&<Btn size="sm" variant="outline" onClick={()=>setShowDupes(true)} title={_t("Find and remove duplicate products (same name, barcode & price)")}>🧹 {_t("Duplicates")} ({dupRemovable})</Btn>}{conflictGroups.length>0&&<Btn size="sm" variant="outline" onClick={()=>setShowConflicts(true)} title={_t("One barcode shared by 2+ products — scan picks the wrong one. Fix here.")} style={{borderColor:C.danger,color:C.danger}}>🔀 {_t("Barcode conflicts")} ({conflictGroups.length})</Btn>}<Btn size="sm" onClick={()=>openItemModal()}>+ {_t("New")}</Btn></div></div>
       <div style={{display:"flex",gap:8,marginBottom:14,flexWrap:"wrap"}}>
         <div style={{flex:1,minWidth:180,position:"relative"}}>
           <span style={{position:"absolute",left:12,top:"50%",transform:"translateY(-50%)",fontSize:14,color:C.textLight}}>🔍</span>
@@ -11548,7 +11613,7 @@ function Tools({sales,items,setItems}){
       <button onClick={handleRefresh} title="Refresh / Reload App" style={{marginLeft:"auto",padding:"8px 16px",borderRadius:8,border:`1.5px solid ${C.info}`,background:C.infoLight,color:C.info,fontFamily:"inherit",fontSize:13,fontWeight:700,cursor:"pointer",display:"flex",alignItems:"center",gap:6}}>🔄 Refresh</button>
       {refreshMsg&&<span style={{fontSize:12,color:C.success,fontWeight:600}}>{refreshMsg}</span>}
     </div>
-    {tab==="export"&&<div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:16}}>{[{icon:"📅",title:"Today's Sales",action:()=>exportCSV(uniqueSalesById(sales).filter(s=>s.date===TODAY&&isCountableSale(s)).map(s=>({id:s.id,date:s.date,time:s.time,type:s.type,total:s.total,vat:s.vat})),"sales-today.csv")},{icon:"📦",title:"Menu & Stock",action:()=>exportCSV(items.map(it=>({name:it.name,category:it.category,price:it.price,cost:it.cost,stock:it.stock})),"menu-stock.csv")},{icon:"📊",title:"Tax Summary",action:()=>{const tx=uniqueSalesById(sales).filter(isCountableSale);exportCSV([{subtotal:tx.reduce((s,o)=>s+(o.subtotal||0),0).toFixed(2),vat:tx.reduce((s,o)=>s+(o.vat||0),0).toFixed(2),total:tx.reduce((s,o)=>s+(o.total||0),0).toFixed(2)}],"tax-summary.csv");}}].map(({icon,title,action})=><Card key={title} style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}><div style={{display:"flex",gap:12,alignItems:"center"}}><span style={{fontSize:26}}>{icon}</span><div style={{fontSize:14,fontWeight:700}}>{title}</div></div><Btn size="sm" variant="outline" onClick={action}>Export</Btn></Card>)}</div>}
+    {tab==="export"&&<div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:16}}>{[{icon:"📅",title:"Today's Sales",action:()=>exportCSV(uniqueSalesById(sales).filter(s=>s.date===TODAY&&isCountableSale(s)).map(s=>({id:s.id,date:s.date,time:s.time,type:s.type,total:s.total,vat:s.vat})),"sales-today.csv")},{icon:"📦",title:"Menu & Stock",action:()=>exportCSV(items.map(it=>({itemId:it.itemId||"",name:it.name,nameAr:it.nameAr||"",category:it.category,price:it.price,cost:it.cost,stock:it.stock,barcode:it.barcode||"",barcodes:(Array.isArray(it.barcodes)?it.barcodes.join(" "):""),active:it.active===false?"no":"yes"})),"menu-stock.csv")},{icon:"📊",title:"Tax Summary",action:()=>{const tx=uniqueSalesById(sales).filter(isCountableSale);exportCSV([{subtotal:tx.reduce((s,o)=>s+(o.subtotal||0),0).toFixed(2),vat:tx.reduce((s,o)=>s+(o.vat||0),0).toFixed(2),total:tx.reduce((s,o)=>s+(o.total||0),0).toFixed(2)}],"tax-summary.csv");}}].map(({icon,title,action})=><Card key={title} style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}><div style={{display:"flex",gap:12,alignItems:"center"}}><span style={{fontSize:26}}>{icon}</span><div style={{fontSize:14,fontWeight:700}}>{title}</div></div><Btn size="sm" variant="outline" onClick={action}>Export</Btn></Card>)}</div>}
     {tab==="prices"&&<Card style={{maxWidth:480}}><div style={{fontSize:15,fontWeight:700,marginBottom:16}}>Bulk Price Update</div><div style={{display:"flex",flexDirection:"column",gap:14}}><Sel label="Category" value={bulkCat} onChange={setBulkCat} options={cats}/><Inp label="Change %" value={bulkPct} onChange={setBulkPct} type="number" placeholder="+10 or -5"/><Btn variant="accent" disabled={!bulkPct} onClick={()=>{const pct=parseFloat(bulkPct);setItems(prev=>prev.map(it=>(bulkCat==="All"||it.category===bulkCat)?{...it,price:parseFloat((it.price*(1+pct/100)).toFixed(2))}:it));alert("Prices updated!");setBulkPct("");}}>Apply</Btn></div></Card>}
     {tab==="backup"&&<Card style={{maxWidth:480}}><div style={{fontSize:15,fontWeight:700,marginBottom:14}}>Backup Data</div><Btn onClick={()=>{const backup={timestamp:new Date().toISOString(),items,sales:sales.slice(-200)};const blob=new Blob([JSON.stringify(backup,null,2)],{type:"application/json"});const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download=`restopos-backup-${TODAY}.json`;a.click();}}>💾 Download Backup</Btn></Card>}
     {tab==="system"&&<Card style={{maxWidth:560}}>
