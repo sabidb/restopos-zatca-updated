@@ -2345,16 +2345,27 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.14.22";
-const APP_VERSION_FULL="RestoPOS v29.14.22 · ZATCA Phase 2";
+const APP_VERSION="v29.14.23";
+const APP_VERSION_FULL="RestoPOS v29.14.23 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
-    version:"v29.14.22",
-    date:"11 Dec 2026",
+    version:"v29.14.23",
+    date:"13 Dec 2026",
     badge:"Latest",
     badgeColor:"#10b981",
+    notes:[
+      "🔀 New “Barcode conflicts” tool in Products — if the same barcode is on two different products, it is now flagged so the till stops ringing up the wrong one. Open it from Products → Barcode conflicts.",
+      "🛡️ The Barcode screen now warns before putting a code that already belongs to another product — so a single piece and a box can’t end up sharing one barcode by mistake.",
+      "📦 The Menu & Stock export (Reports → Export) now includes Item ID and barcodes, so you can review or re-import your full catalogue.",
+    ]
+  },
+  {
+    version:"v29.14.22",
+    date:"11 Dec 2026",
+    badge:"",
+    badgeColor:"#94a3b8",
     notes:[
       "⬇️ Added a direct Windows desktop installer download on the sign-in screen. The download points to the latest published installer release.",
       "🗃️ Product changes are now saved on this till first, then sent to the cloud — so edits, new items and deletions remain queued if the connection drops. Pending changes retry automatically and appear in the cloud-health banner.",
