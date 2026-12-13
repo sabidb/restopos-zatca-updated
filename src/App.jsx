@@ -2359,6 +2359,7 @@ const CHANGELOG=[
       "🔄 New update button on the top toolbar, next to the live clock — check for the newest version and install it with one tap, right from the dashboard. It does the same thing as Settings → Update.",
       "🏷️ The supermarket scan till now has a Unit column showing whether each line is a piece, box, carton, etc. — in Arabic or English, matching your screen language — so a single piece and a bundle are easy to tell apart at a glance.",
       "📥 Product import now understands a Unit column (unit / UOM / وحدة), so your piece/box labels come straight from your upload file.",
+      "♻️ Import now has a “Replace entire catalogue” option — for a clean re-upload it removes the old products and installs only the ones in your file (stock resets to 0; removed items are recoverable for 90 days, with a confirmation first). Use it when the old list is wrong, e.g. a piece and a box were merged into one item.",
     ]
   },
   {
@@ -9851,7 +9852,7 @@ function Create({items,setItems,promos,setPromos,lang="en",onRecoverCatalogue}){
     {showImport&&<ImportWizard
       items={items}
       categories={categories}
-      onApply={(newItems,updatedById)=>{const prev=LS.get("restopos_items")||[];const merged=[...prev.map(it=>updatedById.get(it.id)||it),...newItems];setItems(merged);safeguardImportedCatalogue(merged);ensureCatalogueBackedUp({fromImport:true});}}
+      onApply={(newItems,updatedById,opts)=>{const prev=LS.get("restopos_items")||[];const merged=(opts&&opts.replace)?newItems:[...prev.map(it=>updatedById.get(it.id)||it),...newItems];setItems(merged);safeguardImportedCatalogue(merged);ensureCatalogueBackedUp({fromImport:true});}}
       onPersist={(k,d)=>{const lic=LS.get("restopos_license_v2")?.licenseKey;if(lic)debouncedSync(lic,k,d);}}
       onTemplate={downloadTemplate}
       onClose={()=>setShowImport(false)}

@@ -35,6 +35,7 @@ export default function ImportWizard({ items = [], categories = [], onApply, onC
   const [sheetIdx, setSheetIdx] = useState(0);
   const [mapping, setMapping] = useState({});
   const [updateExisting, setUpdateExisting] = useState(false);
+  const [replaceAll, setReplaceAll] = useState(false); // wipe the catalogue and install only this file
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -96,10 +97,15 @@ export default function ImportWizard({ items = [], categories = [], onApply, onC
     setBusy(true); setProgress(0);
     const cat0 = categories[0] || "General";
     const newItems = []; const updatedById = new Map();
-    const work = [
-      ...plan.create.map((e) => ({ kind: "c", e })),
-      ...plan.update.map((e) => ({ kind: "u", e })),
-    ];
+    // REPLACE mode: build a product for EVERY valid row and hand the caller a
+    // full replacement (it discards the old catalogue). Otherwise follow the
+    // create/update plan and merge onto what exists.
+    const work = replaceAll
+      ? valid.map((row, index) => ({ kind: "c", e: { row, index } }))
+      : [
+          ...plan.create.map((e) => ({ kind: "c", e })),
+          ...plan.update.map((e) => ({ kind: "u", e })),
+        ];
     const CHUNK = 400;
     for (let i = 0; i < work.length; i += CHUNK) {
       for (const w of work.slice(i, i + CHUNK)) {
@@ -116,8 +122,8 @@ export default function ImportWizard({ items = [], categories = [], onApply, onC
       setProgress(Math.min(100, Math.round(((i + CHUNK) / Math.max(1, work.length)) * 100)));
       await new Promise((res) => setTimeout(res, 0)); // yield so the bar paints
     }
-    onApply?.(newItems, updatedById);
-    const rec = { at: new Date().toISOString(), file: raw.fileName, sheet: sheet.name, created: newItems.length, updated: updatedById.size, skipped: plan.skip.length, errors: errors.length };
+    onApply?.(newItems, updatedById, { replace: replaceAll });
+    const rec = { at: new Date().toISOString(), file: raw.fileName, sheet: sheet.name, created: newItems.length, updated: updatedById.size, skipped: replaceAll ? 0 : plan.skip.length, errors: errors.length, replaced: replaceAll };
     const hist = [rec, ...(LS.get(HISTORY_KEY) || [])].slice(0, 50);
     LS.set(HISTORY_KEY, hist); onPersist?.(HISTORY_KEY, hist);
     setResult({ ...rec, errorRows: errors });
@@ -205,8 +211,12 @@ export default function ImportWizard({ items = [], categories = [], onApply, onC
                 </div>
               )}
               <label style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 12, color: C.textMid, cursor: "pointer", lineHeight: 1.4, marginBottom: 12 }}>
-                <input type="checkbox" checked={updateExisting} onChange={(e) => setUpdateExisting(e.target.checked)} style={{ marginTop: 2 }} />
+                <input type="checkbox" checked={updateExisting} disabled={replaceAll} onChange={(e) => setUpdateExisting(e.target.checked)} style={{ marginTop: 2 }} />
                 <span>Update products that already exist (price, cost, names, barcode — <strong>never stock</strong>; a blank cell never erases a value). Leave off to skip them, so re-importing the same file is safe.</span>
+              </label>
+              <label style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 12, color: replaceAll ? C.danger : C.textMid, cursor: "pointer", lineHeight: 1.4, marginBottom: 12, padding: "8px 10px", borderRadius: 8, border: `1px solid ${replaceAll ? C.danger : C.border}`, background: replaceAll ? C.dangerLight : "transparent" }}>
+                <input type="checkbox" checked={replaceAll} onChange={(e) => setReplaceAll(e.target.checked)} style={{ marginTop: 2 }} />
+                <span><strong>Replace entire catalogue</strong> — delete ALL current products and install only the {valid.length} product(s) in this file. Use this for a clean re-upload when the old list is wrong (e.g. merged piece/box items). <strong>Stock counts are reset to 0.</strong> Removed products are recoverable for 90 days; you’ll be asked to confirm once more before it’s written.</span>
               </label>
               <div style={{ maxHeight: 220, overflowY: "auto", border: `1px solid ${C.border}`, borderRadius: 8, marginBottom: 14 }}>
                 <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
@@ -232,7 +242,7 @@ export default function ImportWizard({ items = [], categories = [], onApply, onC
               ) : (
                 <div style={{ display: "flex", gap: 10 }}>
                   <Btn variant="ghost" onClick={onClose} style={{ flex: 1 }}>Cancel</Btn>
-                  <Btn onClick={apply} disabled={plan.summary.create + plan.summary.update === 0} style={{ flex: 2 }}>✓ Apply import — {plan.summary.create + (updateExisting ? plan.summary.update : 0)} product(s)</Btn>
+                  <Btn onClick={apply} variant={replaceAll ? "danger" : undefined} disabled={(replaceAll ? valid.length : plan.summary.create + (updateExisting ? plan.summary.update : 0)) === 0} style={{ flex: 2 }}>{replaceAll ? `⚠️ Replace catalogue — ${valid.length} product(s)` : `✓ Apply import — ${plan.summary.create + (updateExisting ? plan.summary.update : 0)} product(s)`}</Btn>
                 </div>
               )}
             </>
