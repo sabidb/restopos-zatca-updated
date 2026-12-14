@@ -54,6 +54,7 @@ import { earnPoints, redeemValue, nextLoyaltyPoints } from "./lib/loyalty.js";
 import { Card, Btn, Inp, Sel, TextArea, Slider, ToggleRow, Badge, StatCard, Modal, DataTable } from "./components/ui.jsx";
 import { TabBoundary, ErrorBoundary } from "./components/boundaries.jsx";
 import { AuditTrail } from "./screens/AuditTrail.jsx";
+import { AppIntegration } from "./screens/AppIntegration.jsx";
 import { UserAdmin } from "./screens/UserAdmin.jsx";
 import { can, canUse, isGrandfathered, requiredPlan as reqPlanFor, benefitsGained, isUpgrade, trialStatus, effectivePlan, TRIAL_PLAN, DEFAULT_TRIAL_DAYS } from "./config/planFeatures.js";
 import { PlanUpgradeCelebration, UpgradeWall, TrialCountdownBanner, TrialEndPrompt } from "./components/PlanCelebration.jsx";
@@ -2345,15 +2346,27 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.14.23";
-const APP_VERSION_FULL="RestoPOS v29.14.23 · ZATCA Phase 2";
+const APP_VERSION="v29.15.0";
+const APP_VERSION_FULL="RestoPOS v29.15.0 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
+    version:"v29.15.0",
+    date:"14 Dec 2026",
+    badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "🔌 App Integration accounts get a new “App Orders” screen — every order, invoice and refund from your connected app appears here live, with today’s sales, refunds and net total, and a filter for each branch.",
+      "📶 See your connection at a glance: whether API access is switched on, and which branches and tills are live with ZATCA.",
+      "🧾 Every app order now has a customer invoice link — open it to see exactly what your customer sees, with the ZATCA QR code.",
+      "📊 App orders now show the right payment method (Cash, Card…) in your reports, and refunds from your app reduce your totals correctly — including partial refunds.",
+    ],
+  },
+  {
     version:"v29.14.23",
     date:"13 Dec 2026",
-    badge:"Latest",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "🔀 New “Barcode conflicts” tool in Products — if the same barcode is on two different products, it is now flagged so the till stops ringing up the wrong one. Open it from Products → Barcode conflicts.",
@@ -18793,6 +18806,23 @@ export default function App(){
     }finally{setCloudLoading(false);}
   },[license?.licenseKey]);
 
+  // App Integration (the "integration" business type only — the screen that
+  // uses these is never rendered for other types): connection status from the
+  // ZATCA service, and a live feed of the orders, invoices and refunds the
+  // integration API copies into this account's cloud invoice archive.
+  const loadIntegrationStatus=useCallback(async()=>{
+    const lic=license?.licenseKey||LS.get("restopos_license_v2")?.licenseKey;
+    if(!lic)throw new Error("No license key on this device.");
+    const {data}=await callBackend("integration/status",{licenseKey:lic},{retryOnNetworkError:true});
+    return data;
+  },[license?.licenseKey]);
+  const subscribeAppOrders=useCallback((onRows,onError)=>{
+    const lic=license?.licenseKey||LS.get("restopos_license_v2")?.licenseKey;
+    if(!lic){onRows([]);return()=>{};}
+    const q=query(collection(db,"client_data",lic,"invoices"),orderBy("archivedAt","desc"),limit(300));
+    return onSnapshot(q,snap=>onRows(snap.docs.map(d=>({id:d.id,...d.data()}))),err=>onError&&onError(err));
+  },[license?.licenseKey]);
+
   // allSales merges active sales + ALL monthly archive buckets + closed-day
   // archives + anything pulled down from the cloud archive this session.
   const allSales=useMemo(()=>{
@@ -19268,7 +19298,11 @@ export default function App(){
   function handleClearLicense(){LS.del("restopos_license_v2");LS.del("restopos_pins");setLicense(null);setCurrentUser(null);setStep("register");}
   function handleSwitchAccount(){LS.del("restopos_license_v2");LS.del("restopos_client_creds");setLicense(null);setCurrentUser(null);setStep("register");}
   const ALL_NAV=[["dashboard","📊","Dashboard",["Admin","Manager"]],["pos","🖥️","POS",["Admin","Manager","Cashier"]],["settings","⚙️","Settings",["Admin"]],["create","➕","Create",["Admin","Manager"]],["transactions","💳","Transactions",["Admin","Manager"]],["purchases","🧾","Purchases",["Admin","Manager"]],["financials","🏦","Financials",["Admin","Manager"]],["customers","👥","CRM",["Admin","Manager"]],["reports","📋","Reports",["Admin","Manager"]],["advanced","⚡","Advanced",["Admin","Manager"]],["inventory","📦","Inventory",["Admin","Manager"]],["vat","🧾","VAT",["Admin","Manager"]],["shifts","🔄","Shifts",["Admin","Manager"]],["help","❓","Help",["Admin","Manager","Cashier"]]];
-  const NAV=ALL_NAV.filter(([,,,roles])=>currentUser&&roles.includes(currentUser.role));
+  // App Integration accounts get an "App Orders" screen (orders arriving from
+  // their connected app). No other business type sees it.
+  const isIntegrationBiz=getBusinessType(license)==="integration";
+  const NAV=[...ALL_NAV.slice(0,2),...(isIntegrationBiz?[["appOrders","🔌","App Orders",["Admin","Manager"]]]:[]),...ALL_NAV.slice(2)]
+    .filter(([,,,roles])=>currentUser&&roles.includes(currentUser.role));
   const biz=bizProfile(license);
   const superMode=biz.nav==="sidebar"; // sidebar-style types get the ☰ drawer + quick tabs
   // Sidebar navigation: the same modules as the flat bar, grouped as a main
@@ -19277,7 +19311,7 @@ export default function App(){
   const NAV_BY_ID=Object.fromEntries(NAV.map(n=>[n[0],n]));
   const SUPER_LABELS=biz.navLabels||{}; // per-type wording overrides (e.g. supermarket: Create → Products)
   const SUPER_GROUPS=[
-    ["Sell","🛒",["pos","transactions"]],
+    ["Sell","🛒",["pos","appOrders","transactions"]],
     ["Buy","🧾",["purchases","inventory"]],
     ["Catalogue","🏷️",["create"]],
     ["Reports","📈",["dashboard","reports","financials","vat"]],
@@ -19285,7 +19319,7 @@ export default function App(){
     ["Manage","⚙️",["shifts","advanced","settings","help"]],
   ].map(([g,ic,ids])=>[g,ic,ids.filter(id=>NAV_BY_ID[id])]).filter(([,,ids])=>ids.length);
   // Quick tabs always visible on the supermarket top bar (role-permitting).
-  const SUPER_TOP=["pos","transactions","purchases"].filter(id=>NAV_BY_ID[id]);
+  const SUPER_TOP=["pos","appOrders","transactions","purchases"].filter(id=>NAV_BY_ID[id]);
   if(step==="checking")return<div style={{minHeight:"100vh",background:"#0a1628",display:"flex",alignItems:"center",justifyContent:"center"}}><div style={{color:"#fff",fontSize:16}}>Loading…</div></div>;
   // Day 15: the trial locks, but nothing is deleted — the workspace and its
   // cloud copy both stay put, waiting for the client to register. Checked
@@ -19544,6 +19578,7 @@ export default function App(){
         {screen==="pos"&&<POS items={items} setItems={setItems} sales={sales} setSales={setSales} tables={tables} setTables={setTables} promos={promos} license={license} lang={lang} currentUser={currentUser}/>}
         {screen==="settings"&&<Settings company={company} setCompany={setCompany} tables={tables} setTables={setTables} license={license} onClearLicense={handleClearLicense} onSwitchAccount={handleSwitchAccount} pins={pins} setPins={setPins} invoiceFormat={invoiceFormat} setInvoiceFormat={setInvoiceFormat} lang={lang} onLangChange={handleLangChange} sales={allSales} items={items}/>}
         {screen==="create"&&<Create items={items} setItems={setItems} promos={promos} setPromos={setPromos} lang={lang} onRecoverCatalogue={recoverCatalogueUI}/>}
+        {screen==="appOrders"&&isIntegrationBiz&&<AppIntegration loadStatus={loadIntegrationStatus} subscribeOrders={subscribeAppOrders}/>}
         {screen==="transactions"&&<Transactions sales={allSales} setSales={setSales} license={license} lang={lang} autoSyncStatus={autoSyncStatus} archiveIndex={archiveIndex} fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} cloudError={cloudError}/>}
         {/* P&L moved to Financials tab */}
         {screen==="financials"&&<FinancialReports sales={allSales} items={items} license={license} lang={lang} archiveIndex={archiveIndex} fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} cloudError={cloudError}/>}
