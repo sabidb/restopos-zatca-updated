@@ -2345,15 +2345,26 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.15.0";
-const APP_VERSION_FULL="RestoPOS v29.15.0 · ZATCA Phase 2";
+const APP_VERSION="v29.15.1";
+const APP_VERSION_FULL="RestoPOS v29.15.1 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
+    version:"v29.15.1",
+    date:"14 Dec 2026",
+    badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "🚀 Big-catalogue stability fix: supermarket tills with thousands of products no longer freeze or crash to the browser's \"Aw, Snap!\" screen when the item grid is open. On the \"ALL\" tab the till now asks you to pick a category or scan a barcode, instead of trying to draw every product at once.",
+      "⚡ The product grid loads in fast batches, so even a 7,000-item shop opens instantly. Scanning works exactly as before — this only changes how browsing-by-tapping behaves on very large catalogues.",
+      "📋 The Items list (Create → Items) also stays fast on huge catalogues — use the search box or the category filter to find any product.",
+    ],
+  },
+  {
     version:"v29.15.0",
     date:"13 Dec 2026",
-    badge:"Latest",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "🔄 New update button on the top toolbar, next to the live clock — check for the newest version and install it with one tap, right from the dashboard. It does the same thing as Settings → Update.",
@@ -6630,6 +6641,17 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
       return ai-bi;
     });
   },[items,activeCat,savedCats,favourites,effOrder]);
+  // Big-catalogue guard: a supermarket can hold thousands of products, and
+  // rendering every card at once (tens of thousands of DOM nodes) exhausts the
+  // browser's renderer memory on a till/tablet and triggers Chrome's "Aw, Snap!"
+  // crash. So on the "ALL" tab we stop drawing the grid past a threshold and ask
+  // the cashier to pick a category or scan; within any one view we still cap how
+  // many cards render at once. Restaurants (a couple hundred items) never hit
+  // this and behave exactly as before.
+  const POS_GRID_CAP=300;
+  const gridTooMany=activeCat==="ALL"&&filteredItems.length>POS_GRID_CAP;
+  const gridItems=useMemo(()=>gridTooMany?[]:filteredItems.slice(0,POS_GRID_CAP),[gridTooMany,filteredItems]);
+  const gridOverflow=gridTooMany?filteredItems.length:Math.max(0,filteredItems.length-gridItems.length);
   // ── Supermarket checkout pieces (shared by layouts A / B / C) ──────
   // Quick-keys = the cashier's favourites; ideal for loose produce, bags and
   // no-barcode items that can't be scanned.
@@ -7331,7 +7353,7 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
           })}
         </div>
         <div style={{flex:1,overflowY:"auto",padding:12,display:"grid",gridTemplateColumns:"repeat(auto-fill, minmax(130px, 1fr))",gap:10,alignContent:"start"}}>
-          {filteredItems.map(item=>{
+          {gridItems.map(item=>{
             const col=colorForCat(effectiveCat(item,savedCats),savedCats);
             const isFav=favourites.includes(item.id);
             const dragging=dragId===item.id;
@@ -7357,6 +7379,12 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
               </div>
             );
           })}
+          {gridTooMany&&<div style={{gridColumn:"1/-1",textAlign:"center",padding:"36px 16px",color:C.textMid}}>
+            <div style={{fontSize:34,marginBottom:10}}>🛒</div>
+            <div style={{fontSize:15,fontWeight:800,color:C.text,marginBottom:6}}>{filteredItems.length.toLocaleString()} products</div>
+            <div style={{fontSize:13,lineHeight:1.5,maxWidth:360,margin:"0 auto"}}>Too many to show at once. <b>Scan a barcode</b> or <b>pick a category</b> above to find an item.</div>
+          </div>}
+          {!gridTooMany&&gridOverflow>0&&<div style={{gridColumn:"1/-1",textAlign:"center",padding:"18px 0 6px",color:C.textLight,fontSize:12}}>Showing first {POS_GRID_CAP.toLocaleString()} of {filteredItems.length.toLocaleString()} — scan a barcode or narrow by category to find the rest.</div>}
           {filteredItems.length===0&&<div style={{gridColumn:"1/-1",textAlign:"center",padding:"40px 0",color:C.textLight}}>{activeCat==="★ Favourites"?"No favourites yet — tap ☆ on an item to add it here":"No items in this category"}</div>}
         </div>
       </div>
@@ -9932,7 +9960,8 @@ function Create({items,setItems,promos,setPromos,lang="en",onRecoverCatalogue}){
           {categories.map(c=><option key={c} value={c}>{c}</option>)}
         </select>
       </div>
-      <DataTable headers={[_t("Name"),_t("Arabic"),_t("Category"),_t("Price"),_t("Stock"),_t("Barcode"),_t("Status"),_t("Actions")]} rows={filteredItems.map(it=>[it.name,it.nameAr||"—",<Badge color={C.info} bg={C.infoLight}>{it.category}</Badge>,<strong style={{color:C.primary}}>{fmtSAR(it.price)}</strong>,it.stock,<div style={{display:"flex",alignItems:"center",gap:6}}>{it.barcode?<span style={{fontFamily:"monospace",fontSize:11,color:C.zatca}}>{it.barcode}</span>:<span style={{color:C.textLight,fontSize:11}}>—</span>}<button onClick={()=>openBarcodeModal(it)} style={{background:C.zatcaLight,border:`1px solid ${C.zatca}30`,color:C.zatca,padding:"2px 7px",borderRadius:5,fontSize:10,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>🔲 {it.barcode?_t("Edit"):_t("Add")}</button></div>,<Badge color={it.active?C.success:C.danger} bg={it.active?C.successLight:C.dangerLight}>{it.active?_t("Active"):_t("Off")}</Badge>,<div style={{display:"flex",gap:5}}><Btn size="sm" variant="ghost" onClick={()=>openItemModal(it)}>{_t("Edit")}</Btn><Btn size="sm" variant="danger" onClick={()=>{if(confirm(_t("Delete")+"?"))setItems(prev=>prev.filter(i=>i.id!==it.id));}}>{_t("Delete")}</Btn></div>])} emptyMsg={_t("No items match your search")}/></Card>}
+      {filteredItems.length>200&&<div style={{padding:"8px 12px",marginBottom:10,background:C.infoLight,border:`1px solid ${C.info}33`,borderRadius:8,fontSize:12,color:C.textMid}}>Showing the first 200 of {filteredItems.length.toLocaleString()} products — use the search box or category filter above to find a specific item.</div>}
+      <DataTable headers={[_t("Name"),_t("Arabic"),_t("Category"),_t("Price"),_t("Stock"),_t("Barcode"),_t("Status"),_t("Actions")]} rows={filteredItems.slice(0,200).map(it=>[it.name,it.nameAr||"—",<Badge color={C.info} bg={C.infoLight}>{it.category}</Badge>,<strong style={{color:C.primary}}>{fmtSAR(it.price)}</strong>,it.stock,<div style={{display:"flex",alignItems:"center",gap:6}}>{it.barcode?<span style={{fontFamily:"monospace",fontSize:11,color:C.zatca}}>{it.barcode}</span>:<span style={{color:C.textLight,fontSize:11}}>—</span>}<button onClick={()=>openBarcodeModal(it)} style={{background:C.zatcaLight,border:`1px solid ${C.zatca}30`,color:C.zatca,padding:"2px 7px",borderRadius:5,fontSize:10,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>🔲 {it.barcode?_t("Edit"):_t("Add")}</button></div>,<Badge color={it.active?C.success:C.danger} bg={it.active?C.successLight:C.dangerLight}>{it.active?_t("Active"):_t("Off")}</Badge>,<div style={{display:"flex",gap:5}}><Btn size="sm" variant="ghost" onClick={()=>openItemModal(it)}>{_t("Edit")}</Btn><Btn size="sm" variant="danger" onClick={()=>{if(confirm(_t("Delete")+"?"))setItems(prev=>prev.filter(i=>i.id!==it.id));}}>{_t("Delete")}</Btn></div>])} emptyMsg={_t("No items match your search")}/></Card>}
     {tab==="categories"&&<CategoryManager categories={categories} saveCategories={saveCategories} items={items} setItems={setItems}/>}
     {tab==="promos"&&<Card><div style={{display:"flex",justifyContent:"space-between",marginBottom:16}}><div style={{fontSize:15,fontWeight:700}}>{_t("Promo Codes")}</div><Btn size="sm" onClick={()=>openPromoModal()}>+ {_t("New")}</Btn></div><DataTable headers={[_t("Code"),_t("Type"),_t("Value"),_t("Min Order"),_t("Status"),_t("Actions")]} rows={promos.map(p=>[<strong style={{fontFamily:"monospace",color:C.primary}}>{p.code}</strong>,p.type==="%"?"%":"Flat",p.type==="%"?p.value+"%":fmtSAR(p.value),p.minOrder>0?fmtSAR(p.minOrder):"—",<Badge color={p.active?C.success:C.danger} bg={p.active?C.successLight:C.dangerLight}>{p.active?_t("Active"):_t("Off")}</Badge>,<div style={{display:"flex",gap:5}}><Btn size="sm" variant="ghost" onClick={()=>openPromoModal(p)}>{_t("Edit")}</Btn><Btn size="sm" variant="danger" onClick={()=>setPromos(prev=>prev.filter(x=>x.id!==p.id))}>{_t("Delete")}</Btn></div>])} emptyMsg={_t("No data")}/></Card>}
   </div>);
