@@ -13,9 +13,115 @@
 import { useEffect, useMemo, useState } from "react";
 import { C } from "../lib/theme.js";
 import { fmtSAR } from "../lib/format.js";
-import { TODAY } from "../lib/date.js";
+import { TODAY, businessToday } from "../lib/date.js";
 import { Card, Btn, Badge } from "../components/ui.jsx";
 import { appOrderRows, appBranches, summariseAppOrders, branchLabel, isAppRefund, tillState } from "../lib/appOrders.js";
+import { presetRange, rangeProblem, transactionsCsv, branchCsv, statusAlerts } from "../lib/appReport.js";
+
+function downloadCsv(name, text) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: "text/csv;charset=utf-8;" }));
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+const PRESETS = [["today", "Today"], ["yesterday", "Yesterday"], ["7d", "7 days"], ["month", "This month"], ["custom", "Custom"]];
+const inputStyle = { padding: "7px 10px", border: `1px solid ${C.border}`, borderRadius: 8, fontFamily: "inherit", fontSize: 13 };
+const th = (right) => ({ padding: "8px 12px", textAlign: right ? "right" : "left", fontSize: 11, color: C.textMid, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.04em", borderBottom: `1px solid ${C.border}`, whiteSpace: "nowrap" });
+const td = (right) => ({ padding: "8px 12px", textAlign: right ? "right" : "left", whiteSpace: "nowrap", fontSize: 13 });
+
+// Branch report — figures from the RestoPOS server (the ZATCA archive), so they
+// cover every branch and till, any date range, not just the 300 records above.
+function BranchReport({ loadReport, branchOptions, lockBranch }) {
+  const [preset, setPreset] = useState("today");
+  const [range, setRange] = useState(() => presetRange("today", businessToday()));
+  const [branch, setBranch] = useState(lockBranch || "all");
+  const [state, setState] = useState({ loading: false, error: "", data: null });
+  useEffect(() => { if (lockBranch) setBranch(lockBranch); }, [lockBranch]);
+  const problem = rangeProblem(range.from, range.to);
+
+  const load = async () => {
+    if (problem) return;
+    setState((s) => ({ ...s, loading: true, error: "" }));
+    try {
+      const data = await loadReport({ from: range.from, to: range.to, branchId: branch === "all" ? undefined : branch });
+      setState({ loading: false, error: "", data });
+    } catch (e) {
+      setState({ loading: false, error: e.message || "Could not load the report.", data: null });
+    }
+  };
+  useEffect(() => { load(); }, [range.from, range.to, branch]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const pick = (p) => { setPreset(p); const r = presetRange(p, businessToday()); if (r) setRange(r); };
+  const d = state.data, sum = d?.summary;
+  const alerts = statusAlerts(sum?.byStatus);
+  const table = sum ? (branch === "all" ? sum.byBranch : sum.byTill) : [];
+  const branches = [...new Set([...(branchOptions || []), ...((sum?.byBranch || []).map((b) => b.key).filter((k) => k !== "Main"))])].sort();
+  const tag = `${branch === "all" ? "all-branches" : branch}_${range.from}_${range.to}`;
+
+  return (
+    <Card style={{ padding: 16 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+        <div style={{ fontWeight: 700, fontSize: 14 }}>📊 Branch report</div>
+        <div style={{ display: "flex", gap: 6 }}>
+          <Btn variant="ghost" size="sm" disabled={!sum || !table.length} onClick={() => downloadCsv(`branch-report_${tag}.csv`, branchCsv(sum.byBranch))}>⬇ Branches CSV</Btn>
+          <Btn variant="ghost" size="sm" disabled={!d?.transactions?.length} onClick={() => downloadCsv(`transactions_${tag}.csv`, transactionsCsv(d.transactions))}>⬇ Transactions CSV</Btn>
+        </div>
+      </div>
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginBottom: 10 }}>
+        {PRESETS.map(([k, l]) => <Btn key={k} size="sm" variant={preset === k ? "primary" : "ghost"} onClick={() => pick(k)}>{l}</Btn>)}
+        {preset === "custom" && (
+          <>
+            <input type="date" aria-label="From" value={range.from} onChange={(e) => setRange((r) => ({ ...r, from: e.target.value }))} style={inputStyle} />
+            <span style={{ color: C.textMid }}>→</span>
+            <input type="date" aria-label="To" value={range.to} onChange={(e) => setRange((r) => ({ ...r, to: e.target.value }))} style={inputStyle} />
+          </>
+        )}
+        <select value={branch} onChange={(e) => setBranch(e.target.value)} aria-label="Report branch" style={inputStyle} disabled={!!lockBranch}>
+          <option value="all">All branches</option>
+          {[...new Set([...branches, ...(lockBranch ? [lockBranch] : [])])].map((b) => <option key={b} value={b}>{b}</option>)}
+        </select>
+        <Btn variant="ghost" size="sm" onClick={load} disabled={state.loading || !!problem}>{state.loading ? "Loading…" : "↻"}</Btn>
+      </div>
+      {problem && <div style={{ fontSize: 12, color: C.danger, marginBottom: 8 }}>{problem}</div>}
+      {state.error && <div style={{ fontSize: 12, color: C.danger, marginBottom: 8 }}>{state.error}</div>}
+      {sum && (
+        <>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 10 }}>
+            <Stat label="Sales" value={fmtSAR(sum.sales.total)} sub={`${sum.sales.count} invoice${sum.sales.count === 1 ? "" : "s"}`} />
+            <Stat label="Refunds" value={fmtSAR(sum.refunds.total)} color={sum.refunds.count ? C.danger : C.text} sub={`${sum.refunds.count} refund${sum.refunds.count === 1 ? "" : "s"}`} />
+            <Stat label="Net incl. VAT" value={fmtSAR(sum.total)} color={C.primary} sub={`Excl. VAT ${fmtSAR(sum.net)}`} />
+            <Stat label="VAT" value={fmtSAR(sum.vat)} />
+          </div>
+          {alerts.failed > 0 && <div style={{ fontSize: 12, color: C.danger, marginBottom: 6 }}>⚠ {alerts.failed} invoice{alerts.failed === 1 ? " was" : "s were"} not accepted by ZATCA. Contact RestoPOS support.</div>}
+          {alerts.waiting > 0 && <div style={{ fontSize: 12, color: C.warning, marginBottom: 6 }}>{alerts.waiting} invoice{alerts.waiting === 1 ? " is" : "s are"} waiting to be reported to ZATCA — this happens automatically.</div>}
+          {sum.withoutAmounts > 0 && <div style={{ fontSize: 12, color: C.textMid, marginBottom: 6 }}>{sum.withoutAmounts} older invoice{sum.withoutAmounts === 1 ? "" : "s"} from before this report existed {sum.withoutAmounts === 1 ? "is" : "are"} counted but not included in the amounts.</div>}
+          {d.truncated && <div style={{ fontSize: 12, color: C.warning, marginBottom: 6 }}>Very busy period — totals cover the latest 5,000 documents. Choose a shorter date range for exact figures.</div>}
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse" }}>
+              <thead><tr style={{ background: C.bg }}>
+                <th style={th()}>{branch === "all" ? "Branch" : "Till"}</th><th style={th(1)}>Sales</th><th style={th(1)}>Refunds</th><th style={th(1)}>VAT</th><th style={th(1)}>Net incl. VAT</th>
+              </tr></thead>
+              <tbody>
+                {table.map((b) => (
+                  <tr key={b.key} style={{ borderBottom: `1px solid ${C.border}` }}>
+                    <td style={{ ...td(), fontFamily: "monospace", fontWeight: 700 }}>{b.key}</td>
+                    <td style={td(1)}>{b.sales}</td>
+                    <td style={{ ...td(1), color: b.refunds ? C.danger : C.textMid }}>{b.refunds}</td>
+                    <td style={td(1)}>{fmtSAR(b.vat)}</td>
+                    <td style={{ ...td(1), fontWeight: 700 }}>{fmtSAR(b.total)}</td>
+                  </tr>
+                ))}
+                {!table.length && <tr><td colSpan={5} style={{ padding: 20, textAlign: "center", color: C.textMid, fontSize: 13 }}>No app sales in this period.</td></tr>}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+    </Card>
+  );
+}
 
 const TONES = {
   ok: [C.success, C.successLight],
@@ -34,14 +140,15 @@ function Stat({ label, value, sub, color = C.text }) {
   );
 }
 
-export function AppIntegration({ loadStatus, subscribeOrders }) {
+export function AppIntegration({ loadStatus, subscribeOrders, loadReport, lockBranch = null, deviceBranch = null, onSetDeviceBranch = null }) {
   const [status, setStatus] = useState(null);
   const [statusErr, setStatusErr] = useState("");
   const [loadingStatus, setLoadingStatus] = useState(true);
   const [records, setRecords] = useState(null);
   const [feedErr, setFeedErr] = useState("");
   const [day, setDay] = useState(TODAY);
-  const [branch, setBranch] = useState("all");
+  const [branch, setBranch] = useState(lockBranch || "all");
+  useEffect(() => { if (lockBranch) setBranch(lockBranch); }, [lockBranch]);
 
   const refreshStatus = async () => {
     setLoadingStatus(true);
@@ -65,9 +172,11 @@ export function AppIntegration({ loadStatus, subscribeOrders }) {
   const rows = useMemo(() => appOrderRows(records || [], { date: day || null, branchId: branch }), [records, day, branch]);
   const sum = useMemo(() => summariseAppOrders(rows), [rows]);
 
-  const units = status?.units || [];
+  const allUnits = status?.units || [];
+  const units = lockBranch ? allUnits.filter((u) => u.branchId === lockBranch) : allUnits;
   const live = units.filter((u) => u.productionReady).length;
   const api = status?.apiAccess;
+  const unitBranches = [...new Set(allUnits.filter((u) => !u.legacy && u.branchId).map((u) => u.branchId))].sort();
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -98,6 +207,16 @@ export function AppIntegration({ loadStatus, subscribeOrders }) {
           {status && <span style={{ fontSize: 12, color: C.textMid }}>{units.length ? `${live} of ${units.length} till${units.length === 1 ? "" : "s"} live` : "No tills set up with ZATCA yet"}</span>}
         </div>
         {statusErr && <div style={{ fontSize: 12, color: C.danger }}>{statusErr}</div>}
+        {onSetDeviceBranch && unitBranches.length > 0 && (
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", fontSize: 12, color: C.textMid, marginBottom: 10 }}>
+            <span>This device's branch:</span>
+            <select value={deviceBranch || ""} onChange={(e) => onSetDeviceBranch(e.target.value || null)} aria-label="This device's branch" style={inputStyle}>
+              <option value="">Not set (all branches)</option>
+              {[...new Set([...unitBranches, ...(deviceBranch ? [deviceBranch] : [])])].map((b) => <option key={b} value={b}>{b}</option>)}
+            </select>
+            <span style={{ color: C.textLight }}>Managers and cashiers on this device see only this branch.</span>
+          </div>
+        )}
         {status && !api?.enabled && (
           <div style={{ fontSize: 12, color: C.textMid, lineHeight: 1.6 }}>
             RestoPOS issues your app's API key and sets up each branch and till with ZATCA. Contact RestoPOS support to switch on access — your developer then uses the key to send orders.
@@ -124,17 +243,21 @@ export function AppIntegration({ loadStatus, subscribeOrders }) {
         )}
       </Card>
 
+      {loadReport && <BranchReport loadReport={loadReport} lockBranch={lockBranch} branchOptions={unitBranches} />}
+
+      <div style={{ fontWeight: 700, fontSize: 14, marginTop: 4 }}>Live feed</div>
       {/* ── Filters ────────────────────────────────────────────── */}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
         <input type="date" value={day} onChange={(e) => setDay(e.target.value)} aria-label="Day"
           style={{ padding: "7px 10px", border: `1px solid ${C.border}`, borderRadius: 8, fontFamily: "inherit", fontSize: 13 }} />
         <Btn variant={day === TODAY ? "primary" : "ghost"} size="sm" onClick={() => setDay(TODAY)}>Today</Btn>
         <Btn variant={!day ? "primary" : "ghost"} size="sm" onClick={() => setDay("")}>Recent</Btn>
-        <select value={branch} onChange={(e) => setBranch(e.target.value)} aria-label="Branch"
+        <select value={branch} onChange={(e) => setBranch(e.target.value)} aria-label="Branch" disabled={!!lockBranch}
           style={{ padding: "7px 10px", border: `1px solid ${C.border}`, borderRadius: 8, fontFamily: "inherit", fontSize: 13 }}>
           <option value="all">All branches</option>
-          {branches.map((b) => <option key={b} value={b}>{b}</option>)}
+          {[...new Set([...branches, ...(lockBranch ? [lockBranch] : [])])].map((b) => <option key={b} value={b}>{b}</option>)}
         </select>
+        {lockBranch && <span style={{ fontSize: 12, color: C.textMid }}>Showing your branch only ({lockBranch})</span>}
       </div>
 
       {/* ── Totals ─────────────────────────────────────────────── */}

@@ -2346,15 +2346,27 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.15.0";
-const APP_VERSION_FULL="RestoPOS v29.15.0 · ZATCA Phase 2";
+const APP_VERSION="v29.16.0";
+const APP_VERSION_FULL="RestoPOS v29.16.0 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
-    version:"v29.15.0",
+    version:"v29.16.0",
     date:"14 Dec 2026",
     badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "📊 App Orders now has a Branch report — pick Today, Yesterday, 7 days, This month or your own dates and see sales, refunds, VAT and net total for every branch, or for each till in one branch. The figures come straight from your ZATCA records, so every branch and till is included.",
+      "⬇ Download the branch summary or the full list of app invoices and refunds as a spreadsheet (CSV) for your accountant.",
+      "⚠ The report tells you if any invoice is still waiting to be reported to ZATCA, or was not accepted.",
+      "🏬 Set “This device’s branch” (Admin only) so managers and cashiers on that device see only their own branch’s app orders.",
+    ],
+  },
+  {
+    version:"v29.15.0",
+    date:"14 Dec 2026",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "🔌 App Integration accounts get a new “App Orders” screen — every order, invoice and refund from your connected app appears here live, with today’s sales, refunds and net total, and a filter for each branch.",
@@ -18816,6 +18828,17 @@ export default function App(){
     const {data}=await callBackend("integration/status",{licenseKey:lic},{retryOnNetworkError:true});
     return data;
   },[license?.licenseKey]);
+  // App Integration: the branch this device sits in (device-local, Admin sets it).
+  // Manager/Cashier on this device then only see that branch's app orders.
+  // A display limit on this device — not a server-side permission.
+  const [appDeviceBranch,_setAppDeviceBranch]=useState(()=>LS.get("restopos_app_branch")||null);
+  const setAppDeviceBranch=useCallback((b)=>{const v=b||null;_setAppDeviceBranch(v);if(v)LS.set("restopos_app_branch",v);else LS.del("restopos_app_branch");},[]);
+  const loadIntegrationReport=useCallback(async({from,to,branchId})=>{
+    const lic=license?.licenseKey||LS.get("restopos_license_v2")?.licenseKey;
+    if(!lic)throw new Error("No license key on this device.");
+    const {data}=await callBackend("integration/transactions",{licenseKey:lic,from,to,...(branchId?{branchId}:{})},{retryOnNetworkError:true});
+    return data;
+  },[license?.licenseKey]);
   const subscribeAppOrders=useCallback((onRows,onError)=>{
     const lic=license?.licenseKey||LS.get("restopos_license_v2")?.licenseKey;
     if(!lic){onRows([]);return()=>{};}
@@ -19578,7 +19601,7 @@ export default function App(){
         {screen==="pos"&&<POS items={items} setItems={setItems} sales={sales} setSales={setSales} tables={tables} setTables={setTables} promos={promos} license={license} lang={lang} currentUser={currentUser}/>}
         {screen==="settings"&&<Settings company={company} setCompany={setCompany} tables={tables} setTables={setTables} license={license} onClearLicense={handleClearLicense} onSwitchAccount={handleSwitchAccount} pins={pins} setPins={setPins} invoiceFormat={invoiceFormat} setInvoiceFormat={setInvoiceFormat} lang={lang} onLangChange={handleLangChange} sales={allSales} items={items}/>}
         {screen==="create"&&<Create items={items} setItems={setItems} promos={promos} setPromos={setPromos} lang={lang} onRecoverCatalogue={recoverCatalogueUI}/>}
-        {screen==="appOrders"&&isIntegrationBiz&&<AppIntegration loadStatus={loadIntegrationStatus} subscribeOrders={subscribeAppOrders}/>}
+        {screen==="appOrders"&&isIntegrationBiz&&<AppIntegration loadStatus={loadIntegrationStatus} subscribeOrders={subscribeAppOrders} loadReport={loadIntegrationReport} deviceBranch={appDeviceBranch} lockBranch={currentUser?.role!=="Admin"?appDeviceBranch:null} onSetDeviceBranch={currentUser?.role==="Admin"?setAppDeviceBranch:null}/>}
         {screen==="transactions"&&<Transactions sales={allSales} setSales={setSales} license={license} lang={lang} autoSyncStatus={autoSyncStatus} archiveIndex={archiveIndex} fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} cloudError={cloudError}/>}
         {/* P&L moved to Financials tab */}
         {screen==="financials"&&<FinancialReports sales={allSales} items={items} license={license} lang={lang} archiveIndex={archiveIndex} fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} cloudError={cloudError}/>}
