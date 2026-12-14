@@ -2346,13 +2346,13 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.16.0";
-const APP_VERSION_FULL="RestoPOS v29.16.0 · ZATCA Phase 2";
+const APP_VERSION="v29.17.0";
+const APP_VERSION_FULL="RestoPOS v29.17.0 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
-    version:"v29.16.0",
+    version:"v29.17.0",
     date:"14 Dec 2026",
     badge:"Latest",
     badgeColor:"#10b981",
@@ -2364,7 +2364,7 @@ const CHANGELOG=[
     ],
   },
   {
-    version:"v29.15.0",
+    version:"v29.16.0",
     date:"14 Dec 2026",
     badge:"",
     badgeColor:"#10b981",
@@ -2374,6 +2374,18 @@ const CHANGELOG=[
       "🧾 Every app order now has a customer invoice link — open it to see exactly what your customer sees, with the ZATCA QR code.",
       "📊 App orders now show the right payment method (Cash, Card…) in your reports, and refunds from your app reduce your totals correctly — including partial refunds.",
     ],
+  },
+  {
+    version:"v29.15.0",
+    date:"13 Dec 2026",
+    badge:"",
+    badgeColor:"#10b981",
+    notes:[
+      "🔄 New update button on the top toolbar, next to the live clock — check for the newest version and install it with one tap, right from the dashboard. It does the same thing as Settings → Update.",
+      "🏷️ The supermarket scan till now has a Unit column showing whether each line is a piece, box, carton, etc. — in Arabic or English, matching your screen language — so a single piece and a bundle are easy to tell apart at a glance.",
+      "📥 Product import now understands a Unit column (unit / UOM / وحدة), so your piece/box labels come straight from your upload file.",
+      "♻️ Import now has a “Replace entire catalogue” option — for a clean re-upload it removes the old products and installs only the ones in your file (stock resets to 0; removed items are recoverable for 90 days, with a confirmation first). Use it when the old list is wrong, e.g. a piece and a box were merged into one item.",
+    ]
   },
   {
     version:"v29.14.23",
@@ -2401,7 +2413,7 @@ const CHANGELOG=[
   {
     version:"v29.14.21",
     date:"11 Dec 2026",
-    badge:"Latest",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "📦 Your product list can no longer vanish after an update or reinstall. A large catalogue is now backed up to the cloud automatically — on login, on every boot, and the moment you import — instead of only when you tapped “Sync Now”. It restores in full on any till, and a damaged till heals itself from the cloud on its next start.",
@@ -5673,6 +5685,40 @@ function posItemName(item, mode){
   if(mode==="both") return (en&&ar)?`${en} / ${ar}`:(en||ar);
   return en||ar; // default: English (falls back to Arabic if no English name)
 }
+// ─── Unit (piece / box / …) label, shown bilingually in the supermarket till ───
+// Known units map to a clean Arabic/English pair; an unrecognised unit is shown
+// as given. When a product carries no explicit `unit`, we treat a trailing
+// " - <known unit>" name suffix (how the catalogue import tags pack rows) as the
+// unit, and otherwise default to a single piece — the normal scan unit.
+const UNIT_LABELS=[
+  {ar:"حبة",   en:"Piece",  keys:["حبة","حبه","piece","pc","pcs","pce","each","ea","unit","single"]},
+  {ar:"ربطة",  en:"Bundle", keys:["ربطة","ربطه","bundle","bdl","bunch"]},
+  {ar:"كرتون", en:"Carton", keys:["كرتون","كرتونة","carton","ctn","ctns"]},
+  {ar:"علبة",  en:"Box",    keys:["علبة","علبه","box","boxes"]},
+  {ar:"صندوق", en:"Case",   keys:["صندوق","case","cases"]},
+  {ar:"كيس",   en:"Bag",    keys:["كيس","bag","sack"]},
+  {ar:"درزن",  en:"Dozen",  keys:["درزن","dozen","dz","dzn"]},
+  {ar:"كيلو",  en:"Kg",     keys:["كيلو","كجم","kg","kilo","kilogram","kilogramme"]},
+  {ar:"جرام",  en:"Gram",   keys:["جرام","جم","g","gram","grams","gm"]},
+  {ar:"لتر",   en:"Litre",  keys:["لتر","l","ltr","litre","liter"]},
+  {ar:"باكيت", en:"Packet", keys:["باكيت","packet","pack","pkt","pck"]},
+];
+function matchUnit(token){
+  const lc=String(token||"").trim().toLowerCase();
+  if(!lc) return null;
+  return UNIT_LABELS.find(r=>r.keys.some(k=>k.toLowerCase()===lc))||null;
+}
+function unitLabel(item,lang="en"){
+  const isAr=lang==="ar";
+  const def=isAr?"حبة":"Piece"; // no unit recorded → single piece
+  const explicit=String(item?.unit??"").trim();
+  if(explicit){ const hit=matchUnit(explicit); return hit?(isAr?hit.ar:hit.en):explicit; }
+  // Derive from a trailing " - <unit>" suffix ONLY when it is a known unit word,
+  // so real names like "Milk - 1L" are never mistaken for a unit.
+  const m=String(item?.name??"").match(/\s[-–]\s*([^-–]+)$/);
+  if(m){ const hit=matchUnit(m[1]); if(hit) return isAr?hit.ar:hit.en; }
+  return def;
+}
 function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang="en",currentUser=null}){
   // Live POS name-language preference (Settings → POS). Re-read on the custom
   // event the settings screen fires, so a change applies without a reload.
@@ -6814,6 +6860,11 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
         <div style={{flex:1,minWidth:0,display:"flex",alignItems:"center",justifyContent:"center",padding:"0 4px",borderRight:`1px solid ${C.border}`}}>
           <div data-pknav="barcode" aria-label={`Barcode ${item.barcode||"none"}`} style={{fontSize:11,fontFamily:"monospace",color:C.textLight,textAlign:"center",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",padding:"2px 6px",maxWidth:"100%",...cellHL(1)}}>{item.barcode||"—"}</div>
         </div>
+        {/* UNIT (piece/box) — display only: no data-pknav/cellHL so the keyboard
+            navigation columns (name/barcode/price/qty = 0..3) are unchanged. */}
+        <div style={{width:60,flexShrink:0,display:"flex",alignItems:"center",justifyContent:"center",padding:"0 4px",borderRight:`1px solid ${C.border}`}}>
+          <span aria-label={`Unit ${unitLabel(item,lang)}`} style={{fontSize:10.5,fontWeight:800,color:C.primary,background:C.primaryLight,borderRadius:6,padding:"2px 6px",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",maxWidth:"100%",direction:lang==="ar"?"rtl":"ltr"}}>{unitLabel(item,lang)}</span>
+        </div>
         <div style={{width:74,flexShrink:0,display:"flex",alignItems:"center",justifyContent:"flex-end",padding:"0 6px",borderRight:`1px solid ${C.border}`}}>
           {editPriceIdx===idx&&!item.weighed
             ? <input autoFocus value={editPriceVal} inputMode="decimal" placeholder={String(item.price)}
@@ -6883,6 +6934,7 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
           <span style={{flex:1.4,minWidth:0,display:"flex",alignItems:"center",padding:"0 8px",borderRight:`1px solid ${C.border}`}}>ITEM</span>
           <span style={{width:72,flexShrink:0,display:"flex",alignItems:"center",justifyContent:"center",borderRight:`1px solid ${C.border}`}}>ID</span>
           <span style={{flex:1,minWidth:0,display:"flex",alignItems:"center",justifyContent:"center",borderRight:`1px solid ${C.border}`}}>BARCODE</span>
+          <span style={{width:60,display:"flex",alignItems:"center",justifyContent:"center",borderRight:`1px solid ${C.border}`}}>{lang==="ar"?"الوحدة":"UNIT"}</span>
           <span style={{width:74,display:"flex",alignItems:"center",justifyContent:"flex-end",padding:"0 8px",borderRight:`1px solid ${C.border}`}}>PRICE</span>
           <span style={{width:92,display:"flex",alignItems:"center",justifyContent:"center",borderRight:`1px solid ${C.border}`}}>QTY</span>
           <span style={{width:86,display:"flex",alignItems:"center",justifyContent:"flex-end",padding:"0 8px",borderRight:`1px solid ${C.border}`}}>TOTAL</span>
@@ -7521,6 +7573,88 @@ function LiveClock(){
 }
 
 // ═══════════════════════════════════════════════════════════════════
+// TOOLBAR UPDATE BUTTON (sits next to the live clock)
+// Mirrors the Settings → Update flow: check the deployed APP_VERSION, and
+// if it differs, install by refreshing the service worker + clearing caches
+// and hard-reloading. Self-contained so it can live beside the clock.
+// ═══════════════════════════════════════════════════════════════════
+function ClockUpdateButton({lang="en"}){
+  const isAr=lang==="ar";
+  const [state,setState]=useState("idle"); // idle|checking|available|uptodate|installing|error
+  const [latest,setLatest]=useState("");
+  const [msg,setMsg]=useState("");
+  const T=(en,ar)=>isAr?ar:en;
+  async function check(){
+    if(state==="checking"||state==="installing")return;
+    setState("checking");setMsg("");
+    try{
+      const url=new URL(window.location.origin+window.location.pathname);
+      url.searchParams.set("_chk",Date.now().toString());
+      const res=await fetch(url.toString(),{cache:"no-store"});
+      const htmlText=await res.text();
+      let served="";
+      const m=htmlText.match(/APP_VERSION\s*=\s*["'](v[\d.]+)["']/);
+      if(m)served=m[1];
+      if(!served){
+        const jsMatch=htmlText.match(/src="([^"]+\.js)"/g);
+        if(jsMatch){
+          for(const tag of jsMatch.slice(0,4)){
+            const src=tag.match(/src="([^"]+)"/)[1];
+            const jsUrl=src.startsWith("http")?src:(window.location.origin+(src.startsWith("/")?"":"/")+src);
+            try{
+              const jr=await fetch(jsUrl+(jsUrl.includes("?")?"&":"?")+"_chk="+Date.now(),{cache:"no-store"});
+              const jt=await jr.text();
+              const jm=jt.match(/APP_VERSION\s*=\s*["'](v[\d.]+)["']/);
+              if(jm){served=jm[1];break;}
+            }catch(e){}
+          }
+        }
+      }
+      if(!served){ setLatest("");setState("available");setMsg(T("Reload to get the latest","أعد التحميل للحصول على الأحدث"));return; }
+      setLatest(served);
+      setState(served!==APP_VERSION?"available":"uptodate");
+      if(served===APP_VERSION)window.setTimeout(()=>setState(s=>s==="uptodate"?"idle":s),5000);
+    }catch(e){ setState("error");setMsg(T("Check failed","فشل الفحص"));window.setTimeout(()=>setState(s=>s==="error"?"idle":s),6000); }
+  }
+  async function install(){
+    if(state==="installing")return;
+    setState("installing");
+    try{
+      if("serviceWorker" in navigator){
+        try{
+          const regs=await navigator.serviceWorker.getRegistrations();
+          await Promise.all(regs.map(async r=>{ try{await r.update();}catch(e){} try{r.waiting&&r.waiting.postMessage({type:"SKIP_WAITING"});}catch(e){} }));
+        }catch(e){}
+      }
+      if("caches" in window){ try{const keys=await caches.keys();await Promise.all(keys.map(k=>caches.delete(k)));}catch(e){} }
+      window.setTimeout(()=>{
+        try{ const u=new URL(window.location.href);u.searchParams.set("_v",Date.now().toString());window.location.replace(u.toString()); }
+        catch(e){ window.location.reload(true); }
+      },700);
+    }catch(e){ setState("error");setMsg(T("Update failed","فشل التحديث"));window.setTimeout(()=>setState(s=>s==="error"?"idle":s),6000); }
+  }
+  const busy=state==="checking"||state==="installing";
+  const onClick=state==="available"?install:check;
+  let icon="↻",label=T("Check for updates","تحقق من التحديثات");
+  if(state==="checking"){icon="";label=T("Checking…","جارٍ الفحص…");}
+  else if(state==="available"){icon="⬆️";label=latest?T(`Install ${latest}`,`تثبيت ${latest}`):T("Install update","تثبيت التحديث");}
+  else if(state==="installing"){icon="";label=T("Updating…","جارٍ التحديث…");}
+  else if(state==="uptodate"){icon="✓";label=T("Up to date","محدّث");}
+  else if(state==="error"){icon="!";label=msg||T("Retry","أعد المحاولة");}
+  const bg=state==="available"?"linear-gradient(135deg,#F0A500,#D98E00)":"linear-gradient(135deg,#1A3D2B 0%,#1F4D36 100%)";
+  return(
+    <button onClick={onClick} disabled={busy} title={T("Check and install the latest RestoPOS update","تحقق من آخر تحديث لنظام RestoPOS وثبّته")} aria-live="polite"
+      style={{background:bg,borderRadius:10,padding:"8px 14px",marginBottom:20,display:"inline-flex",alignItems:"center",gap:8,border:"1px solid rgba(255,255,255,0.12)",boxShadow:"0 2px 8px rgba(0,0,0,0.1)",color:"#fff",fontFamily:"inherit",fontWeight:800,fontSize:12.5,cursor:busy?"wait":"pointer",height:"fit-content",direction:isAr?"rtl":"ltr"}}>
+      <style>{`@keyframes restoUpdateSpin{to{transform:rotate(360deg)}}`}</style>
+      {busy
+        ? <span style={{width:14,height:14,border:"2px solid rgba(255,255,255,.35)",borderTopColor:"#fff",borderRadius:"50%",animation:"restoUpdateSpin .8s linear infinite",display:"inline-block"}}/>
+        : <span style={{fontSize:14,lineHeight:1}}>{icon}</span>}
+      <span>{label}</span>
+    </button>
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════════
 // DASHBOARD
 // ═══════════════════════════════════════════════════════════════════
 // ═══════════════════════════════════════════════════════════════════
@@ -7622,6 +7756,7 @@ function Dashboard({sales,items,license,lang="en"}){
       {/* TOP ROW: Clock + progress bar + compact license widget */}
       <div style={{display:"flex",gap:14,marginBottom:20,alignItems:"flex-start",flexWrap:"wrap"}}>
         <div style={{flex:"0 0 auto"}}><LiveClock/></div>
+        <div style={{flex:"0 0 auto"}}><ClockUpdateButton lang={lang}/></div>
         <SalesProgressBar sales={sales}/>
         {/* LICENSE INFO WIDGET — pinned to the far right (marginLeft:auto) so it
             never shifts when the Sales Progress Bar is toggled on/off. */}
@@ -9742,7 +9877,7 @@ function Create({items,setItems,promos,setPromos,lang="en",onRecoverCatalogue}){
     {showImport&&<ImportWizard
       items={items}
       categories={categories}
-      onApply={(newItems,updatedById)=>{const prev=LS.get("restopos_items")||[];const merged=[...prev.map(it=>updatedById.get(it.id)||it),...newItems];setItems(merged);safeguardImportedCatalogue(merged);ensureCatalogueBackedUp({fromImport:true});}}
+      onApply={(newItems,updatedById,opts)=>{const prev=LS.get("restopos_items")||[];const merged=(opts&&opts.replace)?newItems:[...prev.map(it=>updatedById.get(it.id)||it),...newItems];setItems(merged);safeguardImportedCatalogue(merged);ensureCatalogueBackedUp({fromImport:true});}}
       onPersist={(k,d)=>{const lic=LS.get("restopos_license_v2")?.licenseKey;if(lic)debouncedSync(lic,k,d);}}
       onTemplate={downloadTemplate}
       onClose={()=>setShowImport(false)}
@@ -11649,7 +11784,7 @@ function Tools({sales,items,setItems}){
       <button onClick={handleRefresh} title="Refresh / Reload App" style={{marginLeft:"auto",padding:"8px 16px",borderRadius:8,border:`1.5px solid ${C.info}`,background:C.infoLight,color:C.info,fontFamily:"inherit",fontSize:13,fontWeight:700,cursor:"pointer",display:"flex",alignItems:"center",gap:6}}>🔄 Refresh</button>
       {refreshMsg&&<span style={{fontSize:12,color:C.success,fontWeight:600}}>{refreshMsg}</span>}
     </div>
-    {tab==="export"&&<div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:16}}>{[{icon:"📅",title:"Today's Sales",action:()=>exportCSV(uniqueSalesById(sales).filter(s=>s.date===TODAY&&isCountableSale(s)).map(s=>({id:s.id,date:s.date,time:s.time,type:s.type,total:s.total,vat:s.vat})),"sales-today.csv")},{icon:"📦",title:"Menu & Stock",action:()=>exportCSV(items.map(it=>({itemId:it.itemId||"",name:it.name,nameAr:it.nameAr||"",category:it.category,price:it.price,cost:it.cost,stock:it.stock,barcode:it.barcode||"",barcodes:(Array.isArray(it.barcodes)?it.barcodes.join(" "):""),active:it.active===false?"no":"yes"})),"menu-stock.csv")},{icon:"📊",title:"Tax Summary",action:()=>{const tx=uniqueSalesById(sales).filter(isCountableSale);exportCSV([{subtotal:tx.reduce((s,o)=>s+(o.subtotal||0),0).toFixed(2),vat:tx.reduce((s,o)=>s+(o.vat||0),0).toFixed(2),total:tx.reduce((s,o)=>s+(o.total||0),0).toFixed(2)}],"tax-summary.csv");}}].map(({icon,title,action})=><Card key={title} style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}><div style={{display:"flex",gap:12,alignItems:"center"}}><span style={{fontSize:26}}>{icon}</span><div style={{fontSize:14,fontWeight:700}}>{title}</div></div><Btn size="sm" variant="outline" onClick={action}>Export</Btn></Card>)}</div>}
+    {tab==="export"&&<div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:16}}>{[{icon:"📅",title:"Today's Sales",action:()=>exportCSV(uniqueSalesById(sales).filter(s=>s.date===TODAY&&isCountableSale(s)).map(s=>({id:s.id,date:s.date,time:s.time,type:s.type,total:s.total,vat:s.vat})),"sales-today.csv")},{icon:"📦",title:"Menu & Stock",action:()=>exportCSV(items.map(it=>({itemId:it.itemId||"",name:it.name,nameAr:it.nameAr||"",category:it.category,unit:it.unit||"",price:it.price,cost:it.cost,stock:it.stock,barcode:it.barcode||"",barcodes:(Array.isArray(it.barcodes)?it.barcodes.join(" "):""),active:it.active===false?"no":"yes"})),"menu-stock.csv")},{icon:"📊",title:"Tax Summary",action:()=>{const tx=uniqueSalesById(sales).filter(isCountableSale);exportCSV([{subtotal:tx.reduce((s,o)=>s+(o.subtotal||0),0).toFixed(2),vat:tx.reduce((s,o)=>s+(o.vat||0),0).toFixed(2),total:tx.reduce((s,o)=>s+(o.total||0),0).toFixed(2)}],"tax-summary.csv");}}].map(({icon,title,action})=><Card key={title} style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}><div style={{display:"flex",gap:12,alignItems:"center"}}><span style={{fontSize:26}}>{icon}</span><div style={{fontSize:14,fontWeight:700}}>{title}</div></div><Btn size="sm" variant="outline" onClick={action}>Export</Btn></Card>)}</div>}
     {tab==="prices"&&<Card style={{maxWidth:480}}><div style={{fontSize:15,fontWeight:700,marginBottom:16}}>Bulk Price Update</div><div style={{display:"flex",flexDirection:"column",gap:14}}><Sel label="Category" value={bulkCat} onChange={setBulkCat} options={cats}/><Inp label="Change %" value={bulkPct} onChange={setBulkPct} type="number" placeholder="+10 or -5"/><Btn variant="accent" disabled={!bulkPct} onClick={()=>{const pct=parseFloat(bulkPct);setItems(prev=>prev.map(it=>(bulkCat==="All"||it.category===bulkCat)?{...it,price:parseFloat((it.price*(1+pct/100)).toFixed(2))}:it));alert("Prices updated!");setBulkPct("");}}>Apply</Btn></div></Card>}
     {tab==="backup"&&<Card style={{maxWidth:480}}><div style={{fontSize:15,fontWeight:700,marginBottom:14}}>Backup Data</div><Btn onClick={()=>{const backup={timestamp:new Date().toISOString(),items,sales:sales.slice(-200)};const blob=new Blob([JSON.stringify(backup,null,2)],{type:"application/json"});const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download=`restopos-backup-${TODAY}.json`;a.click();}}>💾 Download Backup</Btn></Card>}
     {tab==="system"&&<Card style={{maxWidth:560}}>
@@ -15250,8 +15385,8 @@ function BackupManager({sales,items,lang="en"}){
     const blob=new Blob([csv],{type:"text/csv"});const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download=`sales-all-${TODAY}.csv`;a.click();
   }
   function downloadMenuCSV(){
-    const headers=["Name","Arabic Name","Category","Price","Cost","Stock","Active","Barcode"];
-    const rows=items.map(i=>[i.name,i.nameAr||"",i.category,i.price,i.cost||0,i.stock||0,i.active?"Yes":"No",i.barcode||""]);
+    const headers=["Name","Arabic Name","Category","Unit","Price","Cost","Stock","Active","Barcode"];
+    const rows=items.map(i=>[i.name,i.nameAr||"",i.category,i.unit||"",i.price,i.cost||0,i.stock||0,i.active?"Yes":"No",i.barcode||""]);
     const csv=[headers,...rows].map(r=>r.map(v=>`"${String(v).replace(/"/g,'""')}"`).join(",")).join("\n");
     const blob=new Blob([csv],{type:"text/csv"});const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download=`menu-${TODAY}.csv`;a.click();
   }

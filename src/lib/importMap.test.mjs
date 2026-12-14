@@ -16,8 +16,17 @@ test("suggestMapping auto-maps common headers (exact + fuzzy), no double-use", (
 test("applyMapping builds product-field objects from raw rows", () => {
   const mapping = { name: 0, price: 1, barcode: 2, nameAr: -1, category: -1, cost: -1 };
   const rows = applyMapping([["Pepsi", "5", "6281000"], ["Water", "2", ""]], mapping);
-  assert.deepEqual(rows[0], { itemId: "", name: "Pepsi", nameAr: "", category: "", price: "5", cost: "", barcode: "6281000" });
+  assert.deepEqual(rows[0], { itemId: "", name: "Pepsi", nameAr: "", category: "", price: "5", cost: "", barcode: "6281000", unit: "" });
   assert.equal(rows[1].name, "Water");
+});
+
+test("unit column maps from unit / uom / Arabic header, and stays optional", () => {
+  const m = suggestMapping(["Name", "Price", "UOM"]);
+  assert.equal(m.unit, 2);
+  const m2 = suggestMapping(["Name", "Price", "وحدة"]);
+  assert.equal(m2.unit, 2);
+  // unit is not required, so a sheet without it is still complete
+  assert.equal(mappingComplete({ name: 0, price: 1 }), true);
 });
 
 test("mappingComplete requires all required fields mapped", () => {
