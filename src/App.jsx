@@ -185,7 +185,12 @@ function catalogueSubOn(){ return catalogueSubEnabled(); }
 // recovery path (re-import after data loss) most needs this. Only fires for a
 // sizeable list already past/near the cap; a small import syncs fine via the blob.
 // Additive backfill; flag flipped only after a clean push. Best-effort.
+// Also reused on manual product creation (see setItems) so a catalogue grown one
+// product at a time — not just an import — auto-cuts-over before it hits the cap.
+let _safeguardCatalogueInFlight=false;
 async function safeguardImportedCatalogue(items){
+  if(_safeguardCatalogueInFlight) return; // one run at a time — avoid overlapping backfills
+  _safeguardCatalogueInFlight=true;
   try{
     const lk=(LS.get("restopos_license_v2")||{}).licenseKey;
     if(!lk) return;
@@ -196,10 +201,19 @@ async function safeguardImportedCatalogue(items){
     if(!(bytes>=210000 || list.length>=1000)) return;   // small list is safe on the blob
     setCatalogueLicense(lk);
     const r=await backfillCatalogue(list);
-    if(r && r.written>0){ try{ setCatalogueSubEnabled(true); }catch(_){}
-      console.log(`[Catalogue] secured ${r.written} imported products into the subcollection (same-session, no reboot needed).`);
+    // backfillCatalogue only writes MISSING docs, so a retry that finds every
+    // product already pushed returns written:0 — that is still a fully-backed-up
+    // catalogue, so verify the live set covers the local list before flipping.
+    let backedUp=!!(r && r.written>0);
+    if(r && r.written===0 && list.length){
+      try{ const {liveIds,deletedIds}=await getCatalogueIdSets(lk);
+        backedUp=list.every(it=>it&&it.id!=null&&(liveIds.has(String(it.id))||deletedIds.has(String(it.id)))); }catch(_){}
     }
-  }catch(e){ console.warn("[Catalogue] post-import safeguard skipped:",e&&e.message); }
+    if(backedUp){ try{ setCatalogueSubEnabled(true); }catch(_){}
+      console.log(`[Catalogue] secured catalogue into the subcollection (${(r&&r.written)||0} newly written; same-session, no reboot needed).`);
+    }
+  }catch(e){ console.warn("[Catalogue] catalogue safeguard skipped:",e&&e.message); }
+  finally{ _safeguardCatalogueInFlight=false; }
 }
 // Debounced per-key cloud backup engine (src/lib/sync.js). Inject the Firestore
 // handles the same way; must come after db exists, before any screen renders.
@@ -2346,15 +2360,26 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.17.0";
-const APP_VERSION_FULL="RestoPOS v29.17.0 · ZATCA Phase 2";
+const APP_VERSION="v29.18.0";
+const APP_VERSION_FULL="RestoPOS v29.18.0 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
+    version:"v29.18.0",
+    date:"15 Dec 2026",
+    badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "🛒 Fixed: on a large supermarket catalogue, a product you add by hand could show “✅ added” but quietly fail to save to the cloud — so it disappeared after a restart or on another till. New products now back up reliably, however big your catalogue, whether you add them at the scan till or in Products.",
+      "☁️ Your till now moves a big catalogue to the faster per-product cloud backup automatically as it grows — no need to press Sync Now first — so nothing you add is left only on one device.",
+      "🔑 Hardened product saving so two items created in the same instant can’t overwrite each other.",
+    ],
+  },
+  {
     version:"v29.17.0",
     date:"14 Dec 2026",
-    badge:"Latest",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "📊 App Orders now has a Branch report — pick Today, Yesterday, 7 days, This month or your own dates and see sales, refunds, VAT and net total for every branch, or for each till in one branch. The figures come straight from your ZATCA records, so every branch and till is included.",
@@ -9711,7 +9736,7 @@ function Create({items,setItems,promos,setPromos,lang="en",onRecoverCatalogue}){
     // mandatory — an Arabic-only item is valid and can be auto-translated later.
     if((!itemForm.name||!itemForm.name.trim())&&(!itemForm.nameAr||!itemForm.nameAr.trim()))return alert("Enter an English or Arabic name");
     if(!itemForm.price)return alert("Price is required");
-    const item={...itemForm,name:(itemForm.name||"").trim(),nameAr:(itemForm.nameAr||"").trim(),price:parseFloat(itemForm.price),cost:parseFloat(itemForm.cost||0),stock:parseInt(itemForm.stock||0),id:editItem?editItem.id:Date.now()};
+    const item={...itemForm,name:(itemForm.name||"").trim(),nameAr:(itemForm.nameAr||"").trim(),price:parseFloat(itemForm.price),cost:parseFloat(itemForm.cost||0),stock:parseInt(itemForm.stock||0),id:editItem?editItem.id:Date.now()+Math.random()};
     setItems(prev=>editItem?prev.map(i=>i.id===editItem.id?item:i):[...prev,item]);setShowItemModal(false);
   }
   // Decide what one item needs. Returns null (nothing) or {field,from} where
@@ -19092,7 +19117,17 @@ export default function App(){
         for(const it of n){ nextIds.add(String(it.id)); const old=prevById.get(String(it.id)); if(!old||JSON.stringify(old)!==JSON.stringify(it)) catalogueCloud.persist(it); }
         for(const it of (p||[])) if(!nextIds.has(String(it.id))) catalogueCloud.remove(it.id);
       }catch(e){console.error("[Catalogue] subcollection write failed:",e.message);}
-    } else if(_lic_setItems){ debouncedSync(_lic_setItems,"restopos_items",n); }
+    } else if(_lic_setItems){
+      debouncedSync(_lic_setItems,"restopos_items",n);
+      // Blob mode: the whole catalogue syncs as one client_data field, which
+      // sync.js REFUSES past ~350 KB. A till that grew its catalogue by adding
+      // products one at a time (not an import) would then silently stop backing
+      // up every new product — it shows "✅ added" but never reaches the cloud,
+      // so it vanishes on restore / another till. Auto-cut-over to the per-product
+      // subcollection once the list is sizeable (same threshold as the import
+      // safeguard), BEFORE the blob hits the cap, so no manual add is ever lost.
+      safeguardImportedCatalogue(n);
+    }
     if(n.length!==p.length)logActivity(n.length>p.length?"ITEM_ADDED":"ITEM_DELETED",{after:{itemCount:n.length}},currentUser?.role||"System");return n;});}
   function setTables(v){_setTables(p=>{const n=typeof v==="function"?v(p):v;LS.set("restopos_tables",n);const lic=LS.get("restopos_license_v2")?.licenseKey;if(lic)debouncedSync(lic,"restopos_tables",n);return n;});}
   function setUsers(v){_setUsers(p=>{const n=typeof v==="function"?v(p):v;LS.set("restopos_users",n);if(n.length!==p.length)logActivity(n.length>p.length?"USER_ADDED":"USER_DELETED",{after:{userCount:n.length}},currentUser?.role||"System");return n;});}
