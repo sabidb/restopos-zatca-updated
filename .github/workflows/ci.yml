@@ -36,7 +36,10 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
+          # firebase-tools (pulled via npx at its latest) requires JDK >= 25.
+          # setup-java 21 made the emulator refuse to start ("no longer supports
+          # Java version before 25"), so both emulator jobs pin 25.
+          java-version: '25'
       - name: Install
         run: npm install
         working-directory: rules-test
@@ -60,7 +63,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: '25'
       - name: Install
         run: npm ci
         working-directory: functions
