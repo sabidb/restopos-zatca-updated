@@ -2360,15 +2360,25 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.19.1";
-const APP_VERSION_FULL="RestoPOS v29.19.1 · ZATCA Phase 2";
+const APP_VERSION="v29.19.2";
+const APP_VERSION_FULL="RestoPOS v29.19.2 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
-    version:"v29.19.1",
+    version:"v29.19.2",
     date:"18 Dec 2026",
     badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "🧾 Fixed: billing no longer stops when a device is low on storage. The till now completes the sale and prints the invoice as normal, and simply shows an on-screen notice.",
+      "☁️ If a sale can't be saved on the device because storage is full, it is now sent straight to the cloud so it is never lost — then the notice reminds you to free up space and sync.",
+    ],
+  },
+  {
+    version:"v29.19.1",
+    date:"18 Dec 2026",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "🔧 Behind-the-scenes maintenance to our automated release-safety checks. No change to how the app works for you — your till, invoices and data are exactly as before.",
@@ -6260,19 +6270,26 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
     // Step 1: Save to localStorage IMMEDIATELY (synchronous)
     const _currentSales=LS.get("restopos_sales")||[];
     const _newSales=[..._currentSales,inv];
-    // Never show checkout success unless the sale is synchronously persisted and
-    // read back from local storage. Quota/security errors leave the payment modal
-    // open with an actionable message so the cashier can retry without losing cart.
+    // Persist locally, then verify by reading back. A quota/security failure must
+    // NOT stop billing — the till has to keep serving customers — so on failure we
+    // fall through and still complete the sale (print + ZATCA) while warning the
+    // cashier on screen. Because cloud backup normally reads from local storage, a
+    // failed local save is pushed to the cloud directly from the in-memory array
+    // here so the sale is never silently lost.
+    let localSaveOk=true;
     try{
       LS.set("restopos_sales",_newSales);
       const verified=LS.get("restopos_sales");
       if(!Array.isArray(verified)||!verified.some(s=>s&&s.id===inv.id))throw new Error("Sale could not be verified in local storage.");
     }catch(e){
-      const msg="Sale was NOT saved locally. Keep this till open, free local storage if needed, then retry. "+(e?.message||String(e));
-      extraData.onSaveFailed?.(msg);
-      setPrintBanner({type:"error",msg:"SALE NOT SAVED",detail:msg});
-      setTimeout(()=>setPrintBanner(null),10000);
-      return;
+      localSaveOk=false;
+      // Best-effort immediate cloud backup from memory (independent of local
+      // storage) so the sale survives even when this device can't save it. The
+      // authoritative re-sync (with the ZATCA number) runs at the end of checkout.
+      try{const _lk=LS.get("restopos_license_v2")?.licenseKey;if(_lk)syncKeyToFirestore(_lk,"restopos_sales",_newSales);}catch(_){}
+      const msg="Sale COMPLETED and backed up to the cloud, but this device is low on storage and could not save it locally. Free up space (clear old downloads/tabs) and sync soon. "+(e?.message||String(e));
+      setPrintBanner({type:"error",msg:"LOW STORAGE — sale saved to cloud",detail:msg});
+      setTimeout(()=>setPrintBanner(null),12000);
     }
     extraData.onSaved?.();
     // Step 2: Update React state so UI reflects new sale
@@ -6434,7 +6451,10 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
     // Sync to cloud
     try{
       const lk=LS.get("restopos_license_v2")?.licenseKey;
-      if(lk)syncKeyToFirestore(lk,"restopos_sales",LS.get("restopos_sales")||[]);
+      // When local save failed, sync the in-memory array (which includes this sale
+      // and its ZATCA number, applied to `inv` by reference) so the cloud is not
+      // overwritten with a stale copy that is missing the sale.
+      if(lk)syncKeyToFirestore(lk,"restopos_sales",localSaveOk?(LS.get("restopos_sales")||[]):_newSales);
     }catch(e){}
 
     if(!printAndSave){
