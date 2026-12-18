@@ -8,7 +8,7 @@ import { isTrial, isTrialBuild, trialMeta, trialLicense, trialDaysLeft, trialExp
   setTrialBusinessType, syncTrialMeta, consumeTrialStartError,
   normalizePhone, isValidMobile, trialKeyForPhone, TRIAL_DAYS, TRIAL_LIMITS } from "./trial.js";
 import { initTrialMirror, mirrorTrialData, flushTrialMirror } from "./trialMirror.js";
-import { initCloudArchive, archiveSalesDay, flushArchive, restoreArchiveToDevice, backfillArchive, loadArchiveIndex, loadArchivedRange,
+import { initCloudArchive, archiveSalesDay, flushArchive, restoreArchiveToDevice, backfillArchive, pruneConfirmedLocalHistory, loadArchiveIndex, loadArchivedRange,
   syncClosedDays, restoreClosedDays, loadClosedDays } from "./cloudArchive.js";
 import { TERMS_VERSION, TERMS_TITLE, TERMS_DATE, TERMS_PDF_PATH, TERMS_PREAMBLE,
   TERMS_ACKNOWLEDGMENTS, captureClientIp, buildAcceptanceRecord,
@@ -2360,15 +2360,25 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.19.2";
-const APP_VERSION_FULL="RestoPOS v29.19.2 · ZATCA Phase 2";
+const APP_VERSION="v29.20.0";
+const APP_VERSION_FULL="RestoPOS v29.20.0 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
-    version:"v29.19.2",
+    version:"v29.20.0",
     date:"18 Dec 2026",
     badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "🧹 Your till now tidies itself: once older sales are safely backed up to the cloud, it automatically clears them off this device to free up space — so the storage no longer fills up over time. Your recent sales stay on the device for offline use, and anything not yet confirmed in the cloud is never removed.",
+      "📄 Older invoices are still fully available in Transactions and Reports — they load from the cloud when you look them up.",
+    ],
+  },
+  {
+    version:"v29.19.2",
+    date:"18 Dec 2026",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "🧾 Fixed: billing no longer stops when a device is low on storage. The till now completes the sale and prints the invoice as normal, and simply shows an on-screen notice.",
@@ -18624,6 +18634,16 @@ export default function App(){
     setTimeout(()=>{
       backfillArchive(savedLic.licenseKey).catch(e=>console.warn("[Archive] backfill failed:",e.message));
     },9000);
+
+    // Free up the device once history is safely in the cloud. Runs after backfill
+    // so this session's uploads are mostly settled, and only ever removes days the
+    // cloud index confirms — so a device that is low on storage stops filling up
+    // without anything being lost. Best-effort; never allowed to affect billing.
+    setTimeout(()=>{
+      pruneConfirmedLocalHistory(savedLic.licenseKey)
+        .then(r=>{ if(r&&r.pruned)console.log(`[Archive] freed device storage: ${r.pruned} confirmed sale(s), ${r.days} day(s).`); })
+        .catch(e=>console.warn("[Archive] prune skipped:",e&&e.message));
+    },30000);
 
     // Purchase docs & POs: point the cloud adapter at this client and, on every
     // boot, reconcile the device with the Firestore subcollections — so

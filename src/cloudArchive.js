@@ -438,6 +438,118 @@ export async function restoreArchiveToDevice(licenseKey, { days = RESTORE_DAYS }
   return { days: restoredDays, sales: restoredSales, older, truncated };
 }
 
+// ── Pruning confirmed history off a full device ─────────────────────
+//
+// localStorage is a few megabytes. A busy shop's monthly buckets
+// (restopos_sales_YYYY-MM) and the device-only restopos_archived_sales grow
+// forever and eventually fill it, at which point sales can no longer save. All
+// of that history is ALSO in the per-invoice cloud archive (the durable copy),
+// so once a day is confirmed uploaded the device does not need to keep it — a
+// report that reaches back that far pulls the day from the cloud on demand, the
+// same way a freshly-restored device does.
+//
+// The safety rule is absolute: a day is removed from the device ONLY when the
+// cloud index proves the cloud holds exactly that day (same bill count, totals
+// and content fingerprint — the identical check backfillArchive trusts). With no
+// cloud handle, no index, or any mismatch, nothing is pruned. The live working
+// set (restopos_sales, capped at 200 by setSales) is never touched, so the till
+// keeps its recent sales for offline use.
+
+const PRUNE_BUDGET_BYTES = 2500000; // keep at most ~2.5 MB of confirmed history on device
+const PRUNE_KEEP_RECENT_DAYS = 14;  // always keep ~2 weeks locally, even over budget
+
+/** True when the cloud index proves this exact day is already archived. */
+function dayConfirmedInCloud(index, date, daySales) {
+  const cloud = index && index[date];
+  if (!cloud) return false;
+  const local = summariseSales(daySales);
+  return cloud.n === local.n && cloud.total === local.total
+      && cloud.vat === local.vat && cloud.fingerprint === local.fingerprint;
+}
+
+/**
+ * Decide which dates are safe to remove from the device. Pure (no IO) so it can
+ * be unit-tested. Keeps the newest `keepRecentDays` days unconditionally and any
+ * further days that still fit `budgetBytes`; of the remainder (older AND over
+ * budget) it marks for pruning ONLY the days the cloud index confirms. A day the
+ * cloud cannot confirm is always kept, whatever its age.
+ */
+export function selectPrunableDates({ index = {}, localByDay = {},
+    budgetBytes = PRUNE_BUDGET_BYTES, keepRecentDays = PRUNE_KEEP_RECENT_DAYS } = {}) {
+  const newestFirst = Object.keys(localByDay).sort().reverse();
+  const prune = new Set();
+  const keep = new Set();
+  let used = 0;
+  newestFirst.forEach((date, i) => {
+    const size = bytes(JSON.stringify(localByDay[date] || []));
+    const withinRecent = i < keepRecentDays;
+    const withinBudget = used + size <= budgetBytes;
+    if (withinRecent || withinBudget) { keep.add(date); used += size; return; }
+    // Older than the recent window AND over budget: prune only if provably safe.
+    if (dayConfirmedInCloud(index, date, localByDay[date])) prune.add(date);
+    else { keep.add(date); used += size; }
+  });
+  return { prune, keep };
+}
+
+/**
+ * Remove cloud-confirmed older history from this device's monthly buckets and
+ * restopos_archived_sales to free localStorage. Best-effort and never throws —
+ * a failure here must not affect billing. Returns what it removed.
+ */
+export async function pruneConfirmedLocalHistory(licenseKey, opts = {}) {
+  const nothing = (reason) => ({ pruned: 0, days: 0, freedKeys: 0, reason });
+  if (!fb || !licenseKey) return nothing("no-cloud");
+  if (typeof localStorage === "undefined") return nothing("no-storage");
+
+  let index = {};
+  try { index = await loadArchiveIndex(licenseKey); }
+  catch (e) { return nothing("index-failed"); }
+  if (!index || !Object.keys(index).length) return nothing("empty-index");
+
+  // Collect on-device history, grouped by day. The live working set
+  // (restopos_sales) is deliberately excluded — it must stay for offline use.
+  const bucketKeys = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k && /^restopos_sales_\d{4}-\d{2}$/.test(k)) bucketKeys.push(k);
+  }
+  const bucketData = {};
+  const localByDay = {};
+  const add = (s) => { if (s && s.date && s.id != null) (localByDay[s.date] = localByDay[s.date] || []).push(s); };
+  for (const k of bucketKeys) {
+    try { const arr = JSON.parse(localStorage.getItem(k) || "[]") || []; bucketData[k] = arr; arr.forEach(add); }
+    catch (e) { bucketData[k] = []; }
+  }
+  let archived = [];
+  try { archived = JSON.parse(localStorage.getItem("restopos_archived_sales") || "[]") || []; } catch (e) {}
+  archived.forEach(add);
+
+  const { prune } = selectPrunableDates({ index, localByDay,
+    budgetBytes: opts.budgetBytes, keepRecentDays: opts.keepRecentDays });
+  if (!prune.size) return nothing("nothing-to-prune");
+
+  let prunedSales = 0, freedKeys = 0;
+  for (const k of bucketKeys) {
+    const before = bucketData[k].length;
+    const kept = bucketData[k].filter((s) => !(s && prune.has(s.date)));
+    if (kept.length === before) continue;
+    prunedSales += before - kept.length;
+    try {
+      if (kept.length === 0) { localStorage.removeItem(k); freedKeys++; }
+      else localStorage.setItem(k, JSON.stringify(kept));
+    } catch (e) { /* removing data should not fail; ignore if it does */ }
+  }
+  const keptArch = archived.filter((s) => !(s && prune.has(s.date)));
+  if (keptArch.length !== archived.length) {
+    prunedSales += archived.length - keptArch.length;
+    try { localStorage.setItem("restopos_archived_sales", JSON.stringify(keptArch)); } catch (e) {}
+  }
+
+  console.log(`[Archive] pruned ${prunedSales} cloud-confirmed local sale(s) across ${prune.size} day(s); freed ${freedKeys} empty bucket(s).`);
+  return { pruned: prunedSales, days: prune.size, freedKeys, reason: "ok" };
+}
+
 // ═══════════════════════════════════════════════════════════════════
 // CLOSED DAYS — one document per trading session
 //
