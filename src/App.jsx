@@ -2360,15 +2360,24 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.19.0";
-const APP_VERSION_FULL="RestoPOS v29.19.0 · ZATCA Phase 2";
+const APP_VERSION="v29.19.1";
+const APP_VERSION_FULL="RestoPOS v29.19.1 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
-    version:"v29.19.0",
+    version:"v29.19.1",
     date:"18 Dec 2026",
     badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "🔧 Behind-the-scenes maintenance to our automated release-safety checks. No change to how the app works for you — your till, invoices and data are exactly as before.",
+    ],
+  },
+  {
+    version:"v29.19.0",
+    date:"18 Dec 2026",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "🛡️ Your till now warns you on screen if this device is running low on storage — before a sale, invoice or gift card can fail to save. Your data stays backed up to the cloud; the message just reminds you to sync and free up space on the device.",
