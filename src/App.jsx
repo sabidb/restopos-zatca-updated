@@ -14,7 +14,7 @@ import { TERMS_VERSION, TERMS_TITLE, TERMS_DATE, TERMS_PDF_PATH, TERMS_PREAMBLE,
   TERMS_ACKNOWLEDGMENTS, captureClientIp, buildAcceptanceRecord,
   printAcceptanceCertificate } from "./terms.js";
 import { C } from "./lib/theme.js";
-import { LS } from "./lib/storage.js";
+import { LS, safeSet, onStorageWarning, checkStoragePressure } from "./lib/storage.js";
 import { fmtSAR, fmtDate, fmtDateTime } from "./lib/format.js";
 import { vatFromInclusive, netFromInclusive, vatFromInclusiveRaw } from "./lib/tax.js";
 import { TAX_CATEGORIES, TAX_CATEGORY_CODES, normTaxCategory, productVatRate, productTaxCategory, cartVat, hasNonStandard, invoiceTaxGroups, reasonsForCategory, categoryNeedsReason, exemptionReasonText } from "./lib/taxCategories.js";
@@ -468,13 +468,13 @@ const ZATCA_GAP_BACKFILL_LIMIT = 300;
 const ZATCA_BATCH_SIZE = 200;
 
 const invoiceStorage = {
-  getNextCounter() { const c = parseInt(localStorage.getItem(ZATCA_COUNTER_KEY)||"1000",10); localStorage.setItem(ZATCA_COUNTER_KEY,String(c+1)); return c+1; },
+  getNextCounter() { const c = parseInt(localStorage.getItem(ZATCA_COUNTER_KEY)||"1000",10); safeSet(ZATCA_COUNTER_KEY,String(c+1)); return c+1; },
   getLastHash() { return localStorage.getItem(ZATCA_LAST_HASH_KEY)||null; },
   save(inv) {
     const all=this.getAll(); if(all.find(i=>i.invoice_number===inv.invoice_number))return;
     all.unshift(inv);
-    localStorage.setItem(ZATCA_STORAGE_KEY,JSON.stringify(all.slice(0,ZATCA_LOCAL_CACHE_LIMIT)));
-    localStorage.setItem(ZATCA_LAST_HASH_KEY,inv.invoice_hash);
+    safeSet(ZATCA_STORAGE_KEY,all.slice(0,ZATCA_LOCAL_CACHE_LIMIT));
+    safeSet(ZATCA_LAST_HASH_KEY,inv.invoice_hash);
     // Fix: archive EVERY invoice to Firestore the moment it's generated — not just after it's
     // successfully reported. This is what makes 5-year retention safe even if Railway/ZATCA is
     // down or the invoice never leaves the local queue: the immutable record already exists.
@@ -660,8 +660,8 @@ const invoiceStorage = {
       //    picks the ICV sequence back up instead of restarting it.
       const localCounter = parseInt(localStorage.getItem(ZATCA_COUNTER_KEY)||"1000",10);
       if((latestIcv||0) > localCounter){
-        localStorage.setItem(ZATCA_COUNTER_KEY,String(latestIcv));
-        localStorage.setItem(ZATCA_LAST_HASH_KEY,latestHash||"");
+        safeSet(ZATCA_COUNTER_KEY,String(latestIcv));
+        safeSet(ZATCA_LAST_HASH_KEY,latestHash||"");
       }
       // 2) Repopulate the local fast cache, merging with whatever survives
       //    locally (the server copy wins, since it may carry signed_xml or
@@ -671,7 +671,7 @@ const invoiceStorage = {
         const byNumber = new Map(local.map(i=>[i.invoice_number,i]));
         for(const r of recent){ byNumber.set(r.invoice_number,{...byNumber.get(r.invoice_number),...r}); }
         const merged = Array.from(byNumber.values()).sort((a,b)=>(b.icv||0)-(a.icv||0));
-        localStorage.setItem(ZATCA_STORAGE_KEY,JSON.stringify(merged.slice(0,ZATCA_LOCAL_CACHE_LIMIT)));
+        safeSet(ZATCA_STORAGE_KEY,merged.slice(0,ZATCA_LOCAL_CACHE_LIMIT));
       }
       try{window.dispatchEvent(new Event("restopos-invoice"));}catch(e){}
       // Whatever the server just returned is, by definition, filed.
@@ -699,10 +699,10 @@ const invoiceStorage = {
 if (typeof window !== "undefined") { window.__restoposDebug.invoiceStorage = invoiceStorage; }
 
 const fatooraQueue = {
-  enqueue(inv) { const q=this.getQueue(); q.push({invoice_number:inv.invoice_number,queued_at:new Date().toISOString(),attempts:0,status:"pending"}); localStorage.setItem(ZATCA_QUEUE_KEY,JSON.stringify(q)); },
+  enqueue(inv) { const q=this.getQueue(); q.push({invoice_number:inv.invoice_number,queued_at:new Date().toISOString(),attempts:0,status:"pending"}); safeSet(ZATCA_QUEUE_KEY,q); },
   getQueue() { try{return JSON.parse(localStorage.getItem(ZATCA_QUEUE_KEY)||"[]");}catch{return[];} },
-  markSent(n) { localStorage.setItem(ZATCA_QUEUE_KEY,JSON.stringify(this.getQueue().map(q=>q.invoice_number===n?{...q,status:"reported",sent_at:new Date().toISOString()}:q))); },
-  markFailed(n) { localStorage.setItem(ZATCA_QUEUE_KEY,JSON.stringify(this.getQueue().map(q=>q.invoice_number===n?{...q,status:"failed",attempts:(q.attempts||0)+1}:q))); },
+  markSent(n) { safeSet(ZATCA_QUEUE_KEY,this.getQueue().map(q=>q.invoice_number===n?{...q,status:"reported",sent_at:new Date().toISOString()}:q)); },
+  markFailed(n) { safeSet(ZATCA_QUEUE_KEY,this.getQueue().map(q=>q.invoice_number===n?{...q,status:"failed",attempts:(q.attempts||0)+1}:q)); },
   getUrgent() { const cutoff=Date.now()-23*60*60*1000; return this.getQueue().filter(q=>q.status!=="reported"&&new Date(q.queued_at).getTime()<cutoff); },
   // Past the 24-hour ZATCA reporting window — a real compliance miss, not just
   // "approaching". A subset of getUrgent(); surfaced as its own critical alert.
@@ -793,7 +793,7 @@ function simulateZatcaSubmission(inv, { cleared = false } = {}) {
         ? { ...i, zatca_reported: true, zatca_cleared: cleared, phase: 2, trial_simulated: true }
         : i
     );
-    localStorage.setItem(ZATCA_STORAGE_KEY, JSON.stringify(all));
+    safeSet(ZATCA_STORAGE_KEY, all);
   } catch (e) { /* storage best-effort */ }
   fatooraQueue.markSent(inv.invoice_number);
   try { window.dispatchEvent(new Event("restopos-invoice")); } catch (e) {}
@@ -843,7 +843,7 @@ async function reportToFatoora(inv) {
           ? { ...i, zatca_reported: !queuedForRetry, zatca_pending_report: queuedForRetry, phase: 2, icv: data.icv ?? i.icv, signed_invoice_hash: data.invoiceHash || i.invoice_hash_base64, signed_qr_string: data.qr || i.qr_string, signed_xml: data.signedXml || null }
           : i
       );
-      localStorage.setItem(ZATCA_STORAGE_KEY, JSON.stringify(all));
+      safeSet(ZATCA_STORAGE_KEY, all);
     } catch (e) { /* storage best-effort */ }
 
     fatooraQueue.markSent(inv.invoice_number);
@@ -929,7 +929,7 @@ async function clearanceB2BInvoice(inv) {
         ? { ...i, zatca_reported: true, zatca_cleared: true, phase: 2, icv: data.icv ?? i.icv, signed_invoice_hash: data.invoiceHash || i.invoice_hash_base64, signed_qr_string: data.qr || i.qr_string, signed_xml: data.signedXml || null, cleared_xml: legalXml }
         : i
     );
-    localStorage.setItem(ZATCA_STORAGE_KEY, JSON.stringify(all));
+    safeSet(ZATCA_STORAGE_KEY, all);
   } catch (e) {}
   fatooraQueue.markSent(inv.invoice_number);
   notifyZatca({ level:"success", title:"Cleared by ZATCA",
@@ -1118,9 +1118,9 @@ function ZATCAInvoiceHistory(){
     window.addEventListener("restopos-invoice",onInv);
     return()=>window.removeEventListener("restopos-invoice",onInv);
   },[]);
-  async function handleReportToFatoora(inv){setReporting(inv.invoice_number);try{const r=await reportToFatoora(inv);const allInv=invoiceStorage.getAll().map(i=>i.invoice_number===inv.invoice_number?{...i,zatca_reported:!r.queuedForRetry,zatca_pending_report:!!r.queuedForRetry}:i);localStorage.setItem("zatca_invoices_v2",JSON.stringify(allInv));setInvoices(allInv);setQueue(fatooraQueue.getQueue());alert(r.queuedForRetry?`✅ Invoice ${inv.invoice_number} signed and valid to give the customer.\n\nZATCA could not be reached just now — reporting will retry automatically within the 24-hour window. No action needed.`:`✅ Invoice ${inv.invoice_number} reported to FATOORA successfully.`);}catch(e){alert("Failed to report: "+e.message);}setReporting(null);}
+  async function handleReportToFatoora(inv){setReporting(inv.invoice_number);try{const r=await reportToFatoora(inv);const allInv=invoiceStorage.getAll().map(i=>i.invoice_number===inv.invoice_number?{...i,zatca_reported:!r.queuedForRetry,zatca_pending_report:!!r.queuedForRetry}:i);safeSet("zatca_invoices_v2",allInv);setInvoices(allInv);setQueue(fatooraQueue.getQueue());alert(r.queuedForRetry?`✅ Invoice ${inv.invoice_number} signed and valid to give the customer.\n\nZATCA could not be reached just now — reporting will retry automatically within the 24-hour window. No action needed.`:`✅ Invoice ${inv.invoice_number} reported to FATOORA successfully.`);}catch(e){alert("Failed to report: "+e.message);}setReporting(null);}
   // Fix #10: B2B clearance handler
-  async function handleClearanceB2B(inv){setReporting(inv.invoice_number);try{await clearanceB2BInvoice(inv);const allInv=invoiceStorage.getAll().map(i=>i.invoice_number===inv.invoice_number?{...i,zatca_reported:true,zatca_cleared:true}:i);localStorage.setItem("zatca_invoices_v2",JSON.stringify(allInv));setInvoices(allInv);setQueue(fatooraQueue.getQueue());alert(`✅ B2B Invoice ${inv.invoice_number} cleared by ZATCA. You may now share it with the buyer.`);}catch(e){alert("Clearance failed: "+e.message);}setReporting(null);}
+  async function handleClearanceB2B(inv){setReporting(inv.invoice_number);try{await clearanceB2BInvoice(inv);const allInv=invoiceStorage.getAll().map(i=>i.invoice_number===inv.invoice_number?{...i,zatca_reported:true,zatca_cleared:true}:i);safeSet("zatca_invoices_v2",allInv);setInvoices(allInv);setQueue(fatooraQueue.getQueue());alert(`✅ B2B Invoice ${inv.invoice_number} cleared by ZATCA. You may now share it with the buyer.`);}catch(e){alert("Clearance failed: "+e.message);}setReporting(null);}
   const urgent=queue.filter(q=>q.status!=="reported"&&new Date(q.queued_at).getTime()<Date.now()-23*60*60*1000);
 
   // ZATCA requires issued invoices to be retained, which only means anything if
@@ -2360,15 +2360,26 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.18.0";
-const APP_VERSION_FULL="RestoPOS v29.18.0 · ZATCA Phase 2";
+const APP_VERSION="v29.19.0";
+const APP_VERSION_FULL="RestoPOS v29.19.0 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
+    version:"v29.19.0",
+    date:"18 Dec 2026",
+    badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "🛡️ Your till now warns you on screen if this device is running low on storage — before a sale, invoice or gift card can fail to save. Your data stays backed up to the cloud; the message just reminds you to sync and free up space on the device.",
+      "💾 Made saving more reliable for sales, ZATCA invoices, the kitchen display, gift cards and saved bills: if a save ever can’t complete on the device, you’re told clearly instead of it failing silently.",
+      "🧾 Extra protection for the ZATCA invoice counter so invoice numbers can’t be skipped or duplicated if device storage is full.",
+    ],
+  },
+  {
     version:"v29.18.0",
     date:"15 Dec 2026",
-    badge:"Latest",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "🛒 Fixed: on a large supermarket catalogue, a product you add by hand could show “✅ added” but quietly fail to save to the cloud — so it disappeared after a restart or on another till. New products now back up reliably, however big your catalogue, whether you add them at the scan till or in Products.",
@@ -4855,7 +4866,7 @@ function ReceiptModal({order,license,zatcaInvoice,onClose}){
       const a=document.createElement("a");a.href=url;a.download=`Invoice-${order.id}.html`;a.click();URL.revokeObjectURL(url);
       // Record as saved in savedInvoices
       const saved=JSON.parse(localStorage.getItem("restopos_saved_invoices")||"[]");
-      if(!saved.find(s=>s.id===order.id)){saved.unshift({...order,savedAt:new Date().toISOString(),zatcaInvoiceNumber:zatcaInvoice?.invoice_number||null});localStorage.setItem("restopos_saved_invoices",JSON.stringify(saved.slice(0,500)));}
+      if(!saved.find(s=>s.id===order.id)){saved.unshift({...order,savedAt:new Date().toISOString(),zatcaInvoiceNumber:zatcaInvoice?.invoice_number||null});safeSet("restopos_saved_invoices",saved.slice(0,500));}
     }
     if(window.QRCode){doSave();}
     else{const s=document.createElement("script");s.src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js";s.onload=()=>setTimeout(doSave,200);document.head.appendChild(s);}
@@ -10521,7 +10532,7 @@ function DailyReportsTab({allSales=[],license,fetchCloudRange=null}){
         toRemove.forEach(k=>{ try{ localStorage.removeItem(k); }catch(_){} });
         const byMonth={};
         older.forEach(s=>{ const m=((s&&s.date)||"").slice(0,7); if(/^\d{4}-\d{2}$/.test(m)){ (byMonth[m]=byMonth[m]||[]).push(s);} else { recent.push(s); } });
-        Object.entries(byMonth).forEach(([m,arr])=>{ try{ localStorage.setItem(`restopos_sales_${m}`,JSON.stringify(arr)); }catch(_){} });
+        Object.entries(byMonth).forEach(([m,arr])=>{ safeSet(`restopos_sales_${m}`,arr); });
         LS.set("restopos_sales",recent);
         alert(`✅ Merged — this till now holds ${combined.length} invoices.\n\nReloading. Then tap "Rebuild reports" so the figures update, and do the same export→import on the other till.`);
         setTimeout(()=>window.location.reload(),600);
@@ -15272,6 +15283,32 @@ function SyncFailureNotice(){
   </div>;
 }
 
+// Visible warning when this device's local storage is nearly full or a save
+// failed. The data is still cloud-backed (SYNC_KEYS / Firestore archive), so
+// the message reassures rather than alarms — but it tells the operator to
+// sync and free space before a write is lost. Non-blocking and dismissible.
+function StorageWarningNotice(){
+  const [warn,setWarn]=useState(null); // {type,key?,pct?}
+  const [dismissed,setDismissed]=useState(false);
+  useEffect(()=>{
+    const off=onStorageWarning((d)=>{ setWarn(d); setDismissed(false); });
+    // Proactive check now and every few minutes so the operator is warned
+    // BEFORE a write fails rather than after.
+    checkStoragePressure().catch(()=>{});
+    const id=setInterval(()=>{checkStoragePressure().catch(()=>{});},5*60*1000);
+    return ()=>{off();clearInterval(id);};
+  },[]);
+  if(!warn||dismissed)return null;
+  const pressure=warn.type==="pressure";
+  const pctTxt=typeof warn.pct==="number"?` (${Math.round(warn.pct*100)}% full)`:"";
+  return <div role="alert" style={{padding:"8px 12px",background:pressure?"#fff7ed":"#fef2f2",borderBottom:`1px solid ${pressure?"#d97706":"#dc2626"}`,color:pressure?"#7c2d12":"#7f1d1d",fontSize:11.5,fontWeight:700,display:"flex",flexWrap:"wrap",gap:6,alignItems:"center"}}>
+    <span>{pressure?`⚠ This device's storage is almost full${pctTxt}`:"⚠ A save to this device failed — storage may be full"}</span>
+    <span style={{fontWeight:500}}>· Your data is backed up to the cloud. To be safe, sync now and free up space (clear old downloads/tabs) on this device.</span>
+    {warn.key&&!pressure&&<span style={{fontWeight:500,opacity:.85}}>· ({warn.key})</span>}
+    <button onClick={()=>setDismissed(true)} style={{marginLeft:"auto",background:"transparent",border:"none",color:"inherit",fontWeight:800,cursor:"pointer",fontSize:13,fontFamily:"inherit"}} aria-label="Dismiss">✕</button>
+  </div>;
+}
+
 // ═══════════════════════════════════════════════════════════════════
 // CLOUD SYNC STATUS COMPONENT
 // ═══════════════════════════════════════════════════════════════════
@@ -15454,7 +15491,7 @@ function BackupManager({sales,items,lang="en"}){
         if(data.settings?.dashboardConfig)LS.set("restopos_dashboard_config",data.settings.dashboardConfig);
         if(data.settings?.tables)LS.set("restopos_tables",data.settings.tables);
         if(data.settings?.promos)LS.set("restopos_promos",data.settings.promos);
-        if(data.zatcaInvoices)localStorage.setItem("zatca_invoices_v2",JSON.stringify(data.zatcaInvoices));
+        if(data.zatcaInvoices)safeSet("zatca_invoices_v2",data.zatcaInvoices);
         alert("✅ Backup restored successfully! Reloading app...");
         setTimeout(()=>window.location.reload(),1000);
       }catch(err){alert("Failed to restore: "+err.message);}
@@ -16304,22 +16341,22 @@ function KitchenDisplay({sales}){
       recent.forEach(s=>kdsIdsRef.current.add(s.id));
       setOrders(prev=>{
         const updated=[...newOrders,...prev].slice(0,200);
-        localStorage.setItem("restopos_kds_orders",JSON.stringify(updated));
+        safeSet("restopos_kds_orders",updated);
         return updated;
       });
     }
   },[sales]);
   function markReady(id){
     const updated=orders.map(o=>o.id===id?{...o,kdsStatus:"ready",readyAt:new Date().toISOString()}:o);
-    setOrders(updated);localStorage.setItem("restopos_kds_orders",JSON.stringify(updated));
+    setOrders(updated);safeSet("restopos_kds_orders",updated);
   }
   function markDone(id){
     const updated=orders.map(o=>o.id===id?{...o,kdsStatus:"served",servedAt:new Date().toISOString()}:o);
-    setOrders(updated);localStorage.setItem("restopos_kds_orders",JSON.stringify(updated));
+    setOrders(updated);safeSet("restopos_kds_orders",updated);
   }
   function clearDone(){
     const updated=orders.filter(o=>o.kdsStatus!=="served");
-    setOrders(updated);localStorage.setItem("restopos_kds_orders",JSON.stringify(updated));
+    setOrders(updated);safeSet("restopos_kds_orders",updated);
   }
   const filtered=orders.filter(o=>filter==="all"||o.kdsStatus===filter);
   const pendingCount=orders.filter(o=>o.kdsStatus==="pending").length;
@@ -16402,7 +16439,7 @@ function GiftCards(){
   function issueCard(){
     if(!parseFloat(amount)||parseFloat(amount)<=0)return alert("Enter a valid amount.");
     const card={id:Date.now(),code:generateCode(),issuedAt:new Date().toISOString(),originalAmount:parseFloat(amount),balance:parseFloat(amount),status:"active",transactions:[]};
-    const updated=[card,...cards];setCards(updated);localStorage.setItem("restopos_gift_cards",JSON.stringify(updated));
+    const updated=[card,...cards];setCards(updated);safeSet("restopos_gift_cards",updated);
     alert(`✅ Gift card issued!\nCode: ${card.code}\nAmount: SAR ${card.originalAmount}`);
   }
   function checkRedeem(){
@@ -16415,7 +16452,7 @@ function GiftCards(){
   function redeemAmount(card,amt){
     if(amt>card.balance){alert("Amount exceeds card balance.");return;}
     const updated=cards.map(c=>c.code===card.code?{...c,balance:parseFloat((c.balance-amt).toFixed(2)),status:c.balance-amt<=0?"used":"active",transactions:[...c.transactions,{ts:new Date().toISOString(),amount:amt,type:"redeem"}]}:c);
-    setCards(updated);localStorage.setItem("restopos_gift_cards",JSON.stringify(updated));
+    setCards(updated);safeSet("restopos_gift_cards",updated);
     setRedeemCode("");setRedeemResult(null);
     alert(`✅ Redeemed SAR ${amt} from gift card.`);
   }
@@ -19574,7 +19611,7 @@ export default function App(){
         never clipped or shrunk by the UI zoom setting. */}
     <ZatcaNotifications/>
     <div dir={dir(lang)} style={{fontFamily:lang==="ar"?"'Tajawal','Plus Jakarta Sans',sans-serif":"'Plus Jakarta Sans','Tajawal',sans-serif",background:C.bg,height:"100vh",display:"flex",flexDirection:"column",overflow:"hidden",zoom:`${uiScale}%`}}>
-      <SyncFailureNotice/><style>{`@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Tajawal:wght@400;500;700;800&display=swap');html,body,#root{height:100%;margin:0;padding:0;width:100%}*{box-sizing:border-box;margin:0;padding:0}::-webkit-scrollbar{width:5px;height:5px}::-webkit-scrollbar-track{background:${C.bg}}::-webkit-scrollbar-thumb{background:${C.border};border-radius:3px}input,select{outline:none}input:focus,select:focus{border-color:${C.primary}!important}@media print{header,nav{display:none!important}}${lang==="ar"?"body,button,input,select,textarea{font-family:'Tajawal',sans-serif!important}":""}`}</style>
+      <SyncFailureNotice/><StorageWarningNotice/><style>{`@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Tajawal:wght@400;500;700;800&display=swap');html,body,#root{height:100%;margin:0;padding:0;width:100%}*{box-sizing:border-box;margin:0;padding:0}::-webkit-scrollbar{width:5px;height:5px}::-webkit-scrollbar-track{background:${C.bg}}::-webkit-scrollbar-thumb{background:${C.border};border-radius:3px}input,select{outline:none}input:focus,select:focus{border-color:${C.primary}!important}@media print{header,nav{display:none!important}}${lang==="ar"?"body,button,input,select,textarea{font-family:'Tajawal',sans-serif!important}":""}`}</style>
       {TRIAL&&<TrialBanner license={license} onModeChange={handleTrialModeChange} onRegister={handleRegisterFromTrial}/>}
       <div style={{display:"flex",alignItems:"stretch",flexShrink:0,zIndex:100,boxShadow:"0 2px 12px rgba(0,0,0,0.18)",minHeight:50,width:"100%",flexWrap:"nowrap"}}>
         <div style={{background:"linear-gradient(135deg,#1A3D2B 0%,#1F4D36 100%)",display:"flex",alignItems:"center",gap:8,padding:"0 12px",flexShrink:0,borderRight:"1px solid rgba(255,255,255,0.1)"}}>
