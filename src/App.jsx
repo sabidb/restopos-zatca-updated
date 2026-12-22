@@ -2360,15 +2360,24 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.21.0";
-const APP_VERSION_FULL="RestoPOS v29.21.0 · ZATCA Phase 2";
+const APP_VERSION="v29.21.1";
+const APP_VERSION_FULL="RestoPOS v29.21.1 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
-    version:"v29.21.0",
+    version:"v29.21.1",
     date:"22 Dec 2026",
     badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "⚡ Follow-up to the running-cost fix: if the automatic catalogue backup ever hit an error, it could get stuck re-checking every product every few minutes. It now waits before retrying, so a stuck backup can no longer quietly run up cloud costs. Your products are still backed up the moment you add or edit them.",
+    ],
+  },
+  {
+    version:"v29.21.0",
+    date:"22 Dec 2026",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "⚡ Big saving on running costs for shops with a large product list: the till used to re-check every single product against the cloud every few minutes, even when nothing had been added or removed. It now only re-checks when products are actually added or deleted, plus one full safety check every 6 hours.",
@@ -18732,6 +18741,7 @@ export default function App(){
     setCatalogueLicense(lic);
     const ENABLE_AT_BYTES=250*1024; // switch on before the ~350 KB per-key cap bites
     const RECONCILE_MS=6*60*60*1000;                         // forced full re-check every 6h
+    const FAIL_BACKOFF_MS=30*60*1000;                        // cap retries after a failed backfill
     // READ COST (R2): backfillCatalogue only ever writes the products that are
     // MISSING from the cloud — it never rewrites one that is already there,
     // because normal edits persist per product through catalogueCloud.persist
@@ -18760,19 +18770,34 @@ export default function App(){
           if(JSON.stringify(list).length>ENABLE_AT_BYTES)setCatalogueSubEnabled(true);
         }
         if(!catalogueSubOn())return;                         // small catalogue still fits the blob
+        const now=Date.now();
         const sig=idSig(list);                               // id-set change-detector
+        const changed=sig!==LS.get("restopos_catalogue_synced_sig"); // product added or removed
         // An id-set check cannot notice a cloud document that went missing on
         // its own (a dropped write the outbox never saw, a manual delete), so
         // force a full backfill every RECONCILE_MS. That keeps the self-healing
         // the old every-3-minutes behaviour gave us, at 4 passes a day not 480.
         const lastFull=Number(LS.get("restopos_catalogue_reconciled_at")||0);
-        const due=!Number.isFinite(lastFull)||(Date.now()-lastFull)>RECONCILE_MS;
-        if(!due&&sig===LS.get("restopos_catalogue_synced_sig"))return; // nothing added or removed
+        const reconcileDue=!Number.isFinite(lastFull)||(now-lastFull)>RECONCILE_MS;
+        if(!changed&&!reconcileDue)return;                   // nothing added/removed, no re-check due
+        // FAILURE BACKOFF: the full catalogue read happens INSIDE
+        // backfillCatalogue, before any write. If it then throws (one bad
+        // product, a permission error, a failed batch) the synced signature is
+        // never recorded, so the next 3-minute tick would re-read the whole
+        // catalogue again — and again, forever, for the full read cost. Mark
+        // the attempt BEFORE the read so a throw still backs off, and refuse to
+        // retry more than once per FAIL_BACKOFF_MS. A permanently-failing till
+        // then costs ~48 full reads a day, not ~480. A newly added product is
+        // unaffected: it is already backed up live by catalogueCloud.persist on
+        // setItems; this job is only the safety net, so delaying its retry is safe.
+        const lastAttempt=Number(LS.get("restopos_catalogue_attempt_at")||0);
+        if(Number.isFinite(lastAttempt)&&(now-lastAttempt)<FAIL_BACKOFF_MS)return;
+        LS.set("restopos_catalogue_attempt_at",now);
         await backfillCatalogue(list);
-        // Only recorded after a successful pass, so a failure retries on the
-        // next tick exactly as it did before.
+        // Reached only on success: record the signature and reconcile time so
+        // the guards above short-circuit until the next real change or re-check.
         LS.set("restopos_catalogue_synced_sig",sig);
-        LS.set("restopos_catalogue_reconciled_at",Date.now());
+        LS.set("restopos_catalogue_reconciled_at",now);
         console.log("[Catalogue] auto-sync pushed",list.length,"products");
       }catch(e){console.warn("[Catalogue] auto-sync failed:",e.message);}
     }
