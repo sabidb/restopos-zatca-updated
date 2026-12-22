@@ -2360,15 +2360,25 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.20.0";
-const APP_VERSION_FULL="RestoPOS v29.20.0 · ZATCA Phase 2";
+const APP_VERSION="v29.21.0";
+const APP_VERSION_FULL="RestoPOS v29.21.0 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
+    version:"v29.21.0",
+    date:"22 Dec 2026",
+    badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "⚡ Big saving on running costs for shops with a large product list: the till used to re-check every single product against the cloud every few minutes, even when nothing had been added or removed. It now only re-checks when products are actually added or deleted, plus one full safety check every 6 hours.",
+      "🛡️ Nothing changes about how your products are backed up. Price, stock and name edits still save to the cloud the moment you make them, and the regular safety check still catches anything missing.",
+    ],
+  },
+  {
     version:"v29.20.0",
     date:"18 Dec 2026",
-    badge:"Latest",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "🧹 Your till now tidies itself: once older sales are safely backed up to the cloud, it automatically clears them off this device to free up space — so the storage no longer fills up over time. Your recent sales stay on the device for offline use, and anything not yet confirmed in the cloud is never removed.",
@@ -18721,16 +18731,48 @@ export default function App(){
     if(!lic)return;
     setCatalogueLicense(lic);
     const ENABLE_AT_BYTES=250*1024; // switch on before the ~350 KB per-key cap bites
+    const RECONCILE_MS=6*60*60*1000;                         // forced full re-check every 6h
+    // READ COST (R2): backfillCatalogue only ever writes the products that are
+    // MISSING from the cloud — it never rewrites one that is already there,
+    // because normal edits persist per product through catalogueCloud.persist
+    // on setItems. So the only thing that can give it work to do is the SET OF
+    // PRODUCT IDS changing. The previous detector hashed the serialized size of
+    // the whole list, which also moves whenever a price or a stock count moves
+    // — i.e. on every sale — so a large catalogue re-read every product from
+    // Firestore every 3 minutes only to write nothing. On a supermarket till
+    // that was millions of billed reads a day. Key the detector on the id set.
+    const idSig=(list)=>{
+      const ids=[];
+      for(const it of list) if(it&&it.id!=null) ids.push(String(it.id));
+      ids.sort();
+      let h=0;
+      for(const s of ids){
+        for(let i=0;i<s.length;i++) h=(h*31+s.charCodeAt(i))|0;
+        h=(h*31+44)|0;                                       // separator, so "1","23" != "12","3"
+      }
+      return ids.length+":"+h;
+    };
     async function autoCatalogueSync(){
       try{
         const list=LS.get("restopos_items")||[];
-        const bytes=JSON.stringify(list).length;
-        if(!catalogueSubOn()&&bytes>ENABLE_AT_BYTES)setCatalogueSubEnabled(true);
+        if(!catalogueSubOn()){
+          // Only the blob-mode cut-over decision needs the serialized size.
+          if(JSON.stringify(list).length>ENABLE_AT_BYTES)setCatalogueSubEnabled(true);
+        }
         if(!catalogueSubOn())return;                         // small catalogue still fits the blob
-        const sig=list.length+":"+bytes;                     // cheap change-detector
-        if(sig===LS.get("restopos_catalogue_synced_sig"))return; // nothing pending since last push
+        const sig=idSig(list);                               // id-set change-detector
+        // An id-set check cannot notice a cloud document that went missing on
+        // its own (a dropped write the outbox never saw, a manual delete), so
+        // force a full backfill every RECONCILE_MS. That keeps the self-healing
+        // the old every-3-minutes behaviour gave us, at 4 passes a day not 480.
+        const lastFull=Number(LS.get("restopos_catalogue_reconciled_at")||0);
+        const due=!Number.isFinite(lastFull)||(Date.now()-lastFull)>RECONCILE_MS;
+        if(!due&&sig===LS.get("restopos_catalogue_synced_sig"))return; // nothing added or removed
         await backfillCatalogue(list);
+        // Only recorded after a successful pass, so a failure retries on the
+        // next tick exactly as it did before.
         LS.set("restopos_catalogue_synced_sig",sig);
+        LS.set("restopos_catalogue_reconciled_at",Date.now());
         console.log("[Catalogue] auto-sync pushed",list.length,"products");
       }catch(e){console.warn("[Catalogue] auto-sync failed:",e.message);}
     }
