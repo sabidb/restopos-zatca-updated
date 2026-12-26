@@ -5,6 +5,8 @@
 // data was cleared, silently stopped reporting. The service is the authority
 // now; these functions fold its answer into what the till has stored.
 
+import { normTaxCategory, exemptionReasonText } from "./taxCategories.js";
+
 const DAY = 24 * 60 * 60 * 1000;
 const KEEP_REPORTED_MS = 7 * DAY;
 
@@ -148,4 +150,36 @@ export function withinMs(promise, ms) {
     Promise.resolve(promise).catch(() => null),
     new Promise((r) => { timer = setTimeout(() => r(null), ms); }),
   ]).finally(() => clearTimeout(timer));
+}
+
+// ── What a sale line tells ZATCA ─────────────────────────────────────────
+
+/** The parts of a cart line an invoice keeps, tax category included. */
+export function zatcaLine(c) {
+  const line = { name: c.name, price: c.price, qty: c.qty };
+  const cat = normTaxCategory(c.taxCategory);
+  if (cat === "S") return line;
+  return { ...line, taxCategory: cat, taxExemptionReasonCode: c.taxExemptionReasonCode || (cat === "O" ? "VATEX-SA-OOS" : ""), taxExemptionReason: c.taxExemptionReason || "" };
+}
+
+/**
+ * Price and VAT of one line as the signing service expects them. The net price
+ * is deliberately not rounded: the service rounds once, on the whole invoice.
+ */
+export function zatcaLineTax(it, fallbackReason = "") {
+  const cat = normTaxCategory(it.taxCategory);
+  if (cat === "S") return { tax_exclusive_price: it.price / 1.15, VAT_percent: 0.15 };
+  return {
+    tax_exclusive_price: it.price,
+    VAT_percent: 0,
+    tax_category: cat,
+    tax_exemption_code: it.taxExemptionReasonCode || "",
+    tax_exemption_reason: exemptionReasonText(it.taxExemptionReasonCode) || it.taxExemptionReason || fallbackReason || (cat === "O" ? "Not subject to VAT" : ""),
+  };
+}
+
+/** Issue date and time in Saudi Arabia (UTC+3, no daylight saving). */
+export function zatcaIssueTime(iso) {
+  const local = new Date(new Date(iso).getTime() + 3 * 3600000).toISOString();
+  return { issue_date: local.slice(0, 10), issue_time: local.slice(11, 19) };
 }

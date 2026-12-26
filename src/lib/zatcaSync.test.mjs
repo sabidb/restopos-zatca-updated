@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { outcomeOf, mergeDeviceStatus, unconfirmedInvoices, reconcile, pruneQueue, isSignedQR, setupReminder, withinMs } from "./zatcaSync.js";
+import { outcomeOf, mergeDeviceStatus, unconfirmedInvoices, reconcile, pruneQueue, isSignedQR, setupReminder, withinMs, zatcaLine, zatcaLineTax, zatcaIssueTime } from "./zatcaSync.js";
 
 const inv = (n, extra = {}) => ({ invoice_number: `INV-AAAAAA-${n}`, timestamp: "2026-12-20T10:00:00.000Z", icv: 1000 + n, ...extra });
 const ctx = { activatedAt: "2026-12-01T00:00:00.000Z", devicePrefix: "AAAAAA" };
@@ -92,4 +92,17 @@ test("the wait for a signed QR is bounded and never throws", async () => {
   const t = Date.now();
   assert.equal(await withinMs(new Promise(() => {}), 30), null);
   assert.ok(Date.now() - t < 500);
+});
+
+test("a zero-rated product reaches ZATCA as zero-rated, with its reason", () => {
+  const line = zatcaLine({ id: 1, name: "Panadol", price: 20, qty: 2, stock: 5, taxCategory: "Z", taxExemptionReasonCode: "VATEX-SA-35" });
+  assert.deepEqual(zatcaLineTax(line), { tax_exclusive_price: 20, VAT_percent: 0, tax_category: "Z", tax_exemption_code: "VATEX-SA-35", tax_exemption_reason: "Medicines and medical equipment" });
+  assert.equal(zatcaLineTax(zatcaLine({ name: "x", price: 1, qty: 1, taxCategory: "O" })).tax_exemption_code, "VATEX-SA-OOS");
+});
+test("an ordinary line is unchanged", () => {
+  assert.deepEqual(zatcaLine({ id: 1, name: "Milk", price: 11.5, qty: 1, taxCategory: "S" }), { name: "Milk", price: 11.5, qty: 1 });
+  assert.equal(zatcaLineTax({ price: 11.5 }).VAT_percent, 0.15);
+});
+test("a sale after midnight in Riyadh is dated that day", () => {
+  assert.deepEqual(zatcaIssueTime("2026-12-31T22:30:05.000Z"), { issue_date: "2027-01-01", issue_time: "01:30:05" });
 });

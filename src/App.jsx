@@ -34,7 +34,7 @@ import { nextCellId as _gridNextCellId } from "./lib/gridNav.js";
 import { touchedLine } from "./lib/cartScroll.js";
 import { needsDriver } from "./lib/receiptRaster.js";
 import { receiptToEscPos, receiptToSlices, drawQrMatrix } from "./lib/receiptRender.js";
-import { mergeDeviceStatus, unconfirmedInvoices, reconcile as reconcileZatca, pruneQueue, isUnsent, isSignedQR, setupReminder, withinMs } from "./lib/zatcaSync.js";
+import { mergeDeviceStatus, unconfirmedInvoices, reconcile as reconcileZatca, pruneQueue, isUnsent, isSignedQR, setupReminder, withinMs, zatcaLine, zatcaLineTax, zatcaIssueTime } from "./lib/zatcaSync.js";
 import { resolveKeyOnRestore as _resolveKeyOnRestore } from "./lib/syncMerge.js";
 import { initDeviceRegistry, claimDevicePrefix, isDeviceRegistryReady, newOwnerNonce } from "./lib/deviceRegistry.js";
 import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, backfillCatalogue, retryPendingCatalogueWrites, getPendingCatalogueWrites, getCatalogueIdSets, purgeOldTombstones } from "./lib/catalogueCloud.js";
@@ -839,8 +839,9 @@ function buildZatcaReportPayload(inv, licenseKey) {
     invoice: {
       document_type: isDebitNote ? "debit_note" : isCreditNote ? "credit_note" : "invoice",
       serial_number: inv.invoice_number,
-      issue_date: timestamp.slice(0, 10),
-      issue_time: timestamp.slice(11, 19),
+      // Saudi local time, as ZATCA reads it: a sale at 01:30 belongs to that day,
+      // not to the previous one as it would in UTC.
+      ...zatcaIssueTime(timestamp),
       payment_means_code: paymentMeansCode(inv.payMethod),
       // Both credit and debit notes must reference the original invoice and
       // state a reason (BR-KSA-17/56).
@@ -856,8 +857,7 @@ function buildZatcaReportPayload(inv, licenseKey) {
         // deliberately NOT rounded first: rounding each unit to two decimals and
         // then multiplying by quantity drifts from the gross the customer
         // actually paid, and ZATCA validates that the totals tie out.
-        tax_exclusive_price: it.price / 1.15,
-        VAT_percent: 0.15
+        ...zatcaLineTax(it, inv.tax_exemption_reason)
       }))
     }
   };
@@ -977,8 +977,9 @@ async function clearanceB2BInvoice(inv) {
   payload.invoice.buyer = {
     name: inv.buyer_name || "",
     vat_number: inv.buyer_vat || "",
-    id: inv.buyer_vat || "",
-    id_scheme: "TIN",
+    // A VAT number already identifies the buyer; repeating it as a TIN (a
+    // different, 10-digit number) draws a compliance warning from ZATCA.
+    ...(/^3\d{13}3$/.test(inv.buyer_vat||"") ? {} : { id: inv.buyer_vat || "", id_scheme: "TIN" }),
     address: {
       street: inv.buyer_street || inv.buyer_address || inv.customer_address || "",
       building: inv.buyer_building || "",
@@ -1075,9 +1076,11 @@ async function generateZATCAInvoice({seller_name,seller_vat,seller_address,selle
   // so an un-discounted 35.00 order still comes out to exactly 35.00.
   const grossInclusive = items.reduce((s,i)=>s+i.price*i.qty,0);
   const discountAmt = Math.max(0, Math.min(grossInclusive, parseFloat(discount)||0));
-  const discountFactor = grossInclusive>0 ? (grossInclusive-discountAmt)/grossInclusive : 1;
-  if(discountFactor!==1) items = items.map(i=>({...i,price:i.price*discountFactor}));
+  // Scaled to the ROUNDED total: fractions of a halala left in the lines would
+  // otherwise make the reported total differ from the receipt.
   const total = parseFloat((grossInclusive-discountAmt).toFixed(2));
+  const discountFactor = grossInclusive>0 ? total/grossInclusive : 1;
+  if(Math.abs(grossInclusive-total)>1e-9) items = items.map(i=>({...i,price:i.price*discountFactor}));
   // VAT is taken only on standard-rated lines; zero-rated/exempt lines carry 0.
   // For an all-standard order this equals vatFromInclusive(total) exactly.
   const vat_amount = cartVat(items).vat;
@@ -1111,19 +1114,25 @@ async function generateZATCAInvoice({seller_name,seller_vat,seller_address,selle
 // Returns true when a credit note was generated, false when the sale never had
 // a ZATCA invoice to reverse (e.g. a draft or a pre-ZATCA sale), so the caller
 // can still mark it voided locally without touching the tax record.
+// Notes are sent straight away; if that fails they stay queued like any invoice.
+function sendZatcaNote(note){
+  if(isPhase2Active()&&navigator.onLine!==false) submitToZatca(note).catch(e=>console.warn("[ZATCA] note stays queued:",e.message));
+}
 async function issueZatcaCreditNoteForSale(sale, reason) {
   const zatcaNo = sale?.zatcaInvoiceNumber || sale?.voucher || sale?.displayNumber || null;
   const origInv = zatcaNo ? invoiceStorage.getOne(zatcaNo) : null;
   if (!zatcaNo && !origInv) return false;
   const lic = LS.get("restopos_license_v2");
   const comp = LS.get("restopos_company") || {};
-  await generateZATCAInvoice({
+  const note = await generateZATCAInvoice({
     seller_name: lic?.businessName || "",
     seller_vat: lic?.vatNumber || "",
     seller_address: lic?.address || "Riyadh",
     seller_cr: lic?.crNumber || "",
     seller_city: comp?.city || "",
-    items: (origInv?.items || sale?.items || []).map(i => ({ name: i.name, price: i.price, qty: i.qty })),
+    items: (origInv?.items || sale?.items || []).map(zatcaLine),
+    // Stored invoice lines already have the discount in them; the sale's do not.
+    discount: origInv ? 0 : (sale?.discount || 0),
     is_credit_note: true,
     original_invoice_number: zatcaNo || sale?.id,
     credit_note_reason: reason || "Sale reversed",
@@ -1137,6 +1146,7 @@ async function issueZatcaCreditNoteForSale(sale, reason) {
     buyer_postal_code: origInv?.buyer_postal_code || "",
     payMethod: sale?.payMethod || "Cash",
   });
+  sendZatcaNote(note);
   return true;
 }
 
@@ -2455,6 +2465,10 @@ const CHANGELOG=[
       "🧾 Long bills now print full-width and sharp, from the first item to the last. They used to get narrower and blurry the more items they had. English, Arabic and the QR code are all printed at the printer's own quality.",
       "⬇️ Supermarket till: when the list is full, it now scrolls to the item you just scanned and highlights it for a moment.",
       "📡 ZATCA: bills are now reported the moment you save them, and the receipt carries the official signed QR. If the internet is slow, the till waits up to 4 seconds, prints anyway, and reports in the background.",
+      "🧮 ZATCA totals now match the receipt. Some bills used to be reported a few halalas lower than what the customer paid, which ZATCA can reject.",
+      "💊 Zero-rated and exempt products are now reported to ZATCA as 0% VAT, and the receipt shows the right VAT. Sales after midnight are reported on the correct day.",
+      "↩️ Refunds and extra charges are sent to ZATCA straight away.",
+      "🔎 Fast scanning on a slow computer no longer loses the first digit of a barcode.",
       "🔗 ZATCA setup now covers the whole shop. Finish it once on one till and every other till starts reporting by itself, even after clearing the browser.",
       "⚠️ If your one-time ZATCA setup is not finished, a reminder stays at the top of the screen and tells you the next step. It never stops you from billing.",
       "🖨️ New in Advanced → QZ Tray → Print quality: a 60-item test bill, and an option to open the cash drawer after a cash bill. If your drawer used to open through the Windows printer settings, switch this option on.",
@@ -4361,7 +4375,7 @@ function PayKeyboard(){
   );
 }
 
-function PaymentModal({total,subtotal,vat,promos,onConfirm,onClose,license,vno=1,kotNo=1,customers=[],customerName:initCustName="",customerPhone:initCustPhone="",orderType:initOrderType="takeaway",defaultMethod="Cash"}){
+function PaymentModal({standardGross,total,subtotal,vat,promos,onConfirm,onClose,license,vno=1,kotNo=1,customers=[],customerName:initCustName="",customerPhone:initCustPhone="",orderType:initOrderType="takeaway",defaultMethod="Cash"}){
   // ── State ────────────────────────────────────────────────────────
   const [method,setMethod]=useState(defaultMethod||"Cash");
   const [cashGiven,setCashGiven]=useState("");
@@ -4463,8 +4477,10 @@ function PaymentModal({total,subtotal,vat,promos,onConfirm,onClose,license,vno=1
   // the discount (which is computed on the subtotal, unchanged), then derive VAT
   // from the resulting inclusive amount with 15/115 so everything stays consistent.
   const finalTotal=totalAfterDiscount(_origTotal,totalDiscountAmt);
-  const finalVat=vatFromInclusive(finalTotal);
-  const discountedSubtotal=netFromInclusive(finalTotal);
+  // Only the standard-rated share of the bill carries VAT.
+  const _allStandard=standardGross===undefined||Math.abs(standardGross-_origTotal)<0.005||!(_origTotal>0);
+  const finalVat=vatFromInclusive(_allStandard?finalTotal:standardGross*finalTotal/_origTotal);
+  const discountedSubtotal=_allStandard?netFromInclusive(finalTotal):parseFloat((finalTotal-finalVat).toFixed(2));
 
   // Cash defaults to the EXACT amount automatically; user can still type a different amount.
   useEffect(()=>{
@@ -6232,7 +6248,9 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
     }
     function onKey(e){
       if(e.ctrlKey||e.metaKey||e.altKey)return;
-      const now=performance.now();
+      // When the key was sent, not when we got to it: on a busy till the two differ
+      // enough to split a scan and lose its first digit.
+      const now=e.timeStamp||performance.now();
       if(e.key==="Enter"){
         const code=buf.str;buf.str="";
         if(code.length>=MIN){e.preventDefault();e.stopPropagation();restoreField();scanToCartRef.current(code);}
@@ -6483,7 +6501,7 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
           seller_address:license?.address||license?.city||"Riyadh",
           seller_cr:license?.crNumber||"",
           seller_city:(LS.get("restopos_company")?.city)||license?.city||"",
-          items:cart.map(c=>({name:c.name,price:c.price,qty:c.qty})),
+          items:cart.map(zatcaLine),
           discount:totalDiscountAmt||0,
           payMethod:method||"Cash",
           invoice_type:_isB2B?"B2B":"B2C",
@@ -7311,7 +7329,7 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
         }
       `}</style>
       <style>{`@keyframes slideDown{from{opacity:0;transform:translateX(-50%) translateY(-20px)}to{opacity:1;transform:translateX(-50%) translateY(0)}}`}</style>
-      {showPayment&&<PaymentModal total={total} subtotal={subtotal} vat={vat} promos={promos} license={license} vno={vno} kotNo={kotNo} customers={LS.get("restopos_customers")||[]} customerName={customerName} customerPhone={customerPhone} orderType={orderType} defaultMethod={superMode?(LS.get("restopos_pos_default_pay")||"Card"):"Cash"} onConfirm={confirmPayment} onClose={()=>setShowPayment(false)}/>}
+      {showPayment&&<PaymentModal standardGross={cartVat(cart).standardGross} total={total} subtotal={subtotal} vat={vat} promos={promos} license={license} vno={vno} kotNo={kotNo} customers={LS.get("restopos_customers")||[]} customerName={customerName} customerPhone={customerPhone} orderType={orderType} defaultMethod={superMode?(LS.get("restopos_pos_default_pay")||"Card"):"Cash"} onConfirm={confirmPayment} onClose={()=>setShowPayment(false)}/>}
       {showReceipt&&lastOrder&&<ReceiptModal order={lastOrder} license={license} zatcaInvoice={lastZatcaInvoice} onClose={()=>{setShowReceipt(false);setLastZatcaInvoice(null);}}/>}
       {/* ⚖ Weigh picker — pick a weighed product when there's no grid to tap (Layout A/C) */}
       {weighPick&&(
@@ -7690,7 +7708,7 @@ function GlobalScanPopup({items,active}){
     }
     function onKey(e){
       if(e.ctrlKey||e.metaKey||e.altKey)return;
-      const b=buf.current;const now=performance.now();
+      const b=buf.current;const now=e.timeStamp||performance.now();
       if(e.key==="Enter"){
         const code=b.str;b.str="";
         if(code.length>=MIN){e.preventDefault();e.stopPropagation();undoLeak(code);show(code);}
@@ -10429,7 +10447,7 @@ function Transactions({sales,setSales,license,lang="en",autoSyncStatus=null,arch
             const comp=LS.get("restopos_company")||{};
             const zatcaNo=debitTarget.zatcaInvoiceNumber||debitTarget.voucher||debitTarget.displayNumber||debitTarget.id;
             const origInv=zatcaNo?invoiceStorage.getOne(zatcaNo):null;
-            await generateZATCAInvoice({
+            sendZatcaNote(await generateZATCAInvoice({
               seller_name:lic?.businessName||"",
               seller_vat:lic?.vatNumber||"",
               seller_address:lic?.address||"Riyadh",
@@ -10448,7 +10466,7 @@ function Transactions({sales,setSales,license,lang="en",autoSyncStatus=null,arch
               buyer_city:origInv?.buyer_city||"",
               buyer_postal_code:origInv?.buyer_postal_code||"",
               payMethod:debitTarget.payMethod||"Cash",
-            });
+            }));
             alert("✅ Debit note generated and queued for FATOORA reporting.");
           }catch(e){console.warn("[DebitNote]",e);alert("⚠️ Could not generate the debit note — retry from the ZATCA queue.");}
           setDebitBusy(false);setDebitTarget(null);setDebitReason("");setDebitAmount("");
