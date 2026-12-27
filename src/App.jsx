@@ -2451,15 +2451,24 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.22.0";
-const APP_VERSION_FULL="RestoPOS v29.22.0 · ZATCA Phase 2";
+const APP_VERSION="v29.22.1";
+const APP_VERSION_FULL="RestoPOS v29.22.1 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
+    version:"v29.22.1",
+    date:"27 Dec 2026",
+    badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "🛠️ Behind-the-scenes preparation for real ZATCA invoicing by app clients. Nothing changes on your till.",
+    ],
+  },
+  {
     version:"v29.22.0",
     date:"26 Dec 2026",
-    badge:"Latest",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "🧾 Long bills now print full-width and sharp, from the first item to the last. They used to get narrower and blurry the more items they had. English, Arabic and the QR code are all printed at the printer's own quality.",

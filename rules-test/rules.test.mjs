@@ -138,6 +138,10 @@ await t('client CANNOT read another shop ZATCA fleet health', () =>
   assertFails(getDoc(doc(owner, 'zatca_fleet_status', 'REALCLIENT'))));
 await t('nobody in a browser can forge fleet health', () =>
   assertFails(setDoc(doc(admin, 'zatca_fleet_status', TRIAL), { certificateDaysLeft: 999 })));
+await t('admin CAN read live-service fleet health', () =>
+  assertSucceeds(getDoc(doc(admin, 'zatca_fleet_status_production', TRIAL))));
+await t('client CANNOT read live-service fleet health', () =>
+  assertFails(getDoc(doc(owner, 'zatca_fleet_status_production', TRIAL))));
 await t('client records terms acceptance at registration', () =>
   assertSucceeds(setDoc(doc(stranger, 'pending_activations', 'TRIAL-0577777777'), {
     licenseKey: 'TRIAL-0577777777', status: 'pending', credentialsApproved: false,
