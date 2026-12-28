@@ -1366,13 +1366,22 @@ async function restoreFromFirestore(licenseKey){
     // the cloud has MORE than we hold locally, so a healthy device is never shrunk.
     try{
       setCatalogueLicense(licenseKey);
-      const cloudItems=await loadCatalogueCloud();
       const localLen=(LS.get("restopos_items")||[]).length;
-      if(cloudItems&&cloudItems.length>localLen){
-        LS.set("restopos_items",cloudItems);
-        try{ localStorage.setItem(CATALOGUE_FLAG_KEY,"true"); }catch(_){}
-        restored++;
-        console.log(`[Catalogue] Restored ${cloudItems.length} products from the cloud subcollection`);
+      // Cost guard (mirrors hydrateCatalogueFromCloud): the cloud catalogue is only
+      // ever APPLIED when it holds MORE items than this device. A cheap count() tells
+      // us that without reading every document, so when the cloud can't hold more than
+      // we already have we skip the full per-document read entirely. This path runs on
+      // every boot and every manual Sync, so the saving is large. A null count
+      // (old client / error) falls through to the full read, so behaviour is unchanged.
+      const cloudCount=await getCatalogueCount(licenseKey);
+      if(cloudCount==null || cloudCount>localLen){
+        const cloudItems=await loadCatalogueCloud();
+        if(cloudItems&&cloudItems.length>localLen){
+          LS.set("restopos_items",cloudItems);
+          try{ localStorage.setItem(CATALOGUE_FLAG_KEY,"true"); }catch(_){}
+          restored++;
+          console.log(`[Catalogue] Restored ${cloudItems.length} products from the cloud subcollection`);
+        }
       }
     }catch(e){ console.warn("[Restore] catalogue subcollection pull failed:",e&&e.message); }
     console.log(`[Sync] Restored ${restored} keys from Firestore`);
@@ -2360,15 +2369,24 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.21.2";
-const APP_VERSION_FULL="RestoPOS v29.21.2 · ZATCA Phase 2";
+const APP_VERSION="v29.21.3";
+const APP_VERSION_FULL="RestoPOS v29.21.3 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
-    version:"v29.21.2",
+    version:"v29.21.3",
     date:"28 Dec 2026",
     badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "⚡ Bigger running-cost saving: the till had a second place that re-downloaded your whole product list — on every startup and every time you pressed Sync — even when nothing had changed. It now checks the count first and only downloads when products were actually added, the same way the startup check already does. Your products load and back up exactly as before; this just stops the repeated full downloads that were driving up cloud usage.",
+    ],
+  },
+  {
+    version:"v29.21.2",
+    date:"28 Dec 2026",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "⚡ Another running-cost saving for shops with a large product list: when the till starts up it used to re-download your entire product list from the cloud every time, just to check nothing was missing. It now checks the count first and only downloads the full list when something has actually changed — a big cut in cloud usage on busy tills. Your products still load and back up exactly as before.",
@@ -19426,14 +19444,16 @@ export default function App(){
       // Load the current cloud count. A load failure means we can't verify — keep
       // the marker and retry; never clear it on uncertainty.
       let cloudCount=null;
-      try{ cloudCount=(await loadCatalogueCloud()).length; }
-      catch(e){ if(local.length>0) markCatalogueBackupPending(LS,{count:local.length}); return {ok:false,reason:"load-failed"}; }
+      // Cheap count() instead of reading every product just to measure the cloud.
+      try{ cloudCount=await getCatalogueCount(lk); }
+      catch(e){ cloudCount=null; }
+      if(cloudCount==null){ if(local.length>0) markCatalogueBackupPending(LS,{count:local.length}); return {ok:false,reason:"load-failed"}; }
       const d=catalogueBackupDecision({localCount:local.length,cloudCount,pending,online});
       if(d.action==="already-safe"){ try{ setCatalogueSubEnabled(true); }catch(_){}; clearCatalogueBackupPending(LS); return {ok:true,reason:"already-safe",cloud:cloudCount,local:local.length}; }
       // d.action==="backup": push every product, then VERIFY by re-reading the count.
       try{
         await backfillCatalogue(local);
-        let after=null; try{ after=(await loadCatalogueCloud()).length; }catch(_){ after=null; }
+        let after=null; try{ after=await getCatalogueCount(lk); }catch(_){ after=null; }
         if(after!=null && after>=local.length){
           try{ setCatalogueSubEnabled(true); }catch(_){}
           clearCatalogueBackupPending(LS);
