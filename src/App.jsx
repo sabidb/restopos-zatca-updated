@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { initializeApp } from "firebase/app";
-import { getFirestore, collection, query, where, getDocs, updateDoc, doc, addDoc, getDoc, onSnapshot, setDoc, deleteDoc, orderBy, limit, startAfter, arrayUnion, writeBatch, deleteField, connectFirestoreEmulator, runTransaction } from "firebase/firestore";
+import { getFirestore, collection, query, where, getDocs, updateDoc, doc, addDoc, getDoc, onSnapshot, setDoc, deleteDoc, orderBy, limit, startAfter, arrayUnion, writeBatch, deleteField, connectFirestoreEmulator, runTransaction, getCountFromServer } from "firebase/firestore";
 import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken, connectAuthEmulator } from "firebase/auth";
 import { getStorage, ref, uploadBytes, getDownloadURL } from "firebase/storage";
 import { isTrial, isTrialBuild, trialMeta, trialLicense, trialDaysLeft, trialExpired,
@@ -37,7 +37,7 @@ import { receiptToEscPos, receiptToSlices, drawQrMatrix } from "./lib/receiptRen
 import { mergeDeviceStatus, unconfirmedInvoices, reconcile as reconcileZatca, pruneQueue, isUnsent, isSignedQR, setupReminder, withinMs, zatcaLine, zatcaLineTax, zatcaIssueTime } from "./lib/zatcaSync.js";
 import { resolveKeyOnRestore as _resolveKeyOnRestore } from "./lib/syncMerge.js";
 import { initDeviceRegistry, claimDevicePrefix, isDeviceRegistryReady, newOwnerNonce } from "./lib/deviceRegistry.js";
-import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, backfillCatalogue, retryPendingCatalogueWrites, getPendingCatalogueWrites, getCatalogueIdSets, purgeOldTombstones } from "./lib/catalogueCloud.js";
+import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, getCatalogueCount, backfillCatalogue, retryPendingCatalogueWrites, getPendingCatalogueWrites, getCatalogueIdSets, purgeOldTombstones } from "./lib/catalogueCloud.js";
 import { catalogueSubEnabled, setCatalogueSubEnabled, CATALOGUE_FLAG_KEY } from "./lib/catalogueFlag.js";
 import { markBackupPending as markCatalogueBackupPending, readBackupPending as readCatalogueBackupPending, clearBackupPending as clearCatalogueBackupPending, backupDecision as catalogueBackupDecision } from "./lib/catalogueBackup.js";
 import { initPurchaseStore, setPurchaseInvoicesLocal, loadPurchaseInvoices, flushPurchaseSync, subscribePurchaseChanges, getPurchaseRevision } from "./lib/purchaseStore.js";
@@ -179,7 +179,7 @@ initCloudArchive({ db, doc, collection, setDoc, getDoc, getDocs, query, where, o
 // R1 — optional catalogue subcollection (one doc per product), for tenants whose
 // catalogue is too large for the 350 KB client_data blob. OFF by default; the
 // operator backfills and flips restopos_catalogue_subcollection during cutover.
-initCatalogueCloud({ db, doc, setDoc, deleteDoc, collection, getDocs, writeBatch });
+initCatalogueCloud({ db, doc, setDoc, deleteDoc, collection, getDocs, writeBatch, getCountFromServer, query, where });
 // Per-licence (admin/server flag) OR synced account flag OR per-device override.
 function catalogueSubOn(){ return catalogueSubEnabled(); }
 // Make a freshly IMPORTED catalogue durable in the SAME session, instead of
@@ -1457,13 +1457,22 @@ async function restoreFromFirestore(licenseKey){
     // the cloud has MORE than we hold locally, so a healthy device is never shrunk.
     try{
       setCatalogueLicense(licenseKey);
-      const cloudItems=await loadCatalogueCloud();
       const localLen=(LS.get("restopos_items")||[]).length;
-      if(cloudItems&&cloudItems.length>localLen){
-        LS.set("restopos_items",cloudItems);
-        try{ localStorage.setItem(CATALOGUE_FLAG_KEY,"true"); }catch(_){}
-        restored++;
-        console.log(`[Catalogue] Restored ${cloudItems.length} products from the cloud subcollection`);
+      // Cost guard (mirrors hydrateCatalogueFromCloud): the cloud catalogue is only
+      // ever APPLIED when it holds MORE items than this device. A cheap count() tells
+      // us that without reading every document, so when the cloud can't hold more than
+      // we already have we skip the full per-document read entirely. This path runs on
+      // every boot and every manual Sync, so the saving is large. A null count
+      // (old client / error) falls through to the full read, so behaviour is unchanged.
+      const cloudCount=await getCatalogueCount(licenseKey);
+      if(cloudCount==null || cloudCount>localLen){
+        const cloudItems=await loadCatalogueCloud();
+        if(cloudItems&&cloudItems.length>localLen){
+          LS.set("restopos_items",cloudItems);
+          try{ localStorage.setItem(CATALOGUE_FLAG_KEY,"true"); }catch(_){}
+          restored++;
+          console.log(`[Catalogue] Restored ${cloudItems.length} products from the cloud subcollection`);
+        }
       }
     }catch(e){ console.warn("[Restore] catalogue subcollection pull failed:",e&&e.message); }
     console.log(`[Sync] Restored ${restored} keys from Firestore`);
@@ -2451,15 +2460,24 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.22.0";
-const APP_VERSION_FULL="RestoPOS v29.22.0 · ZATCA Phase 2";
+const APP_VERSION="v29.22.1";
+const APP_VERSION_FULL="RestoPOS v29.22.1 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
+    version:"v29.22.1",
+    date:"28 Dec 2026",
+    badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "⚡ Lower running cost: the till no longer re-downloads your whole product list when nothing has changed — on startup or when you press Sync. Your products load and back up exactly as before.",
+    ],
+  },
+  {
     version:"v29.22.0",
     date:"26 Dec 2026",
-    badge:"Latest",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "🧾 Long bills now print full-width and sharp, from the first item to the last. They used to get narrower and blurry the more items they had. English, Arabic and the QR code are all printed at the printer's own quality.",
@@ -2472,6 +2490,24 @@ const CHANGELOG=[
       "🔗 ZATCA setup now covers the whole shop. Finish it once on one till and every other till starts reporting by itself, even after clearing the browser.",
       "⚠️ If your one-time ZATCA setup is not finished, a reminder stays at the top of the screen and tells you the next step. It never stops you from billing.",
       "🖨️ New in Advanced → QZ Tray → Print quality: a 60-item test bill, and an option to open the cash drawer after a cash bill. If your drawer used to open through the Windows printer settings, switch this option on.",
+    ],
+  },
+  {
+    version:"v29.21.3",
+    date:"28 Dec 2026",
+    badge:"",
+    badgeColor:"#10b981",
+    notes:[
+      "⚡ Bigger running-cost saving: the till had a second place that re-downloaded your whole product list — on every startup and every time you pressed Sync — even when nothing had changed. It now checks the count first and only downloads when products were actually added, the same way the startup check already does. Your products load and back up exactly as before; this just stops the repeated full downloads that were driving up cloud usage.",
+    ],
+  },
+  {
+    version:"v29.21.2",
+    date:"28 Dec 2026",
+    badge:"",
+    badgeColor:"#10b981",
+    notes:[
+      "⚡ Another running-cost saving for shops with a large product list: when the till starts up it used to re-download your entire product list from the cloud every time, just to check nothing was missing. It now checks the count first and only downloads the full list when something has actually changed — a big cut in cloud usage on busy tills. Your products still load and back up exactly as before.",
     ],
   },
   {
@@ -19521,10 +19557,25 @@ export default function App(){
     const lk=license?.licenseKey||LS.get("restopos_license_v2")?.licenseKey;
     if(!lk) return {ok:false,reason:"no-license"};
     setCatalogueLicense(lk);
+    const localLen=(LS.get("restopos_items")||[]).length;
+    // Cost guard: hydrate only ever PULLS when the cloud holds more products than
+    // this device (force: at least as many). A cheap count() tells us the cloud's
+    // live item count without reading every document — so when the cloud can't
+    // have more than we already hold, we skip the full per-document read entirely.
+    // This is the common case on a healthy till and was previously a full read of
+    // the whole catalogue on EVERY boot. A null count (old client / error) falls
+    // through to the full read, so behaviour is unchanged where counting fails.
+    if(!force){
+      try{
+        const cloudCount=await getCatalogueCount(lk);
+        if(cloudCount!=null && cloudCount<=localLen){
+          return {ok:true,changed:false,cloud:cloudCount,local:localLen,viaCount:true};
+        }
+      }catch(e){ /* fall through to the full read */ }
+    }
     let cloudItems=[];
     try{ cloudItems=await loadCatalogueCloud(); }
     catch(e){ return {ok:false,reason:"load-failed",error:e&&e.message}; }
-    const localLen=(LS.get("restopos_items")||[]).length;
     const cloudLen=cloudItems.length;
     const apply=force ? (cloudLen>0 && cloudLen>=localLen) : (cloudLen>localLen);
     if(apply){
@@ -19567,14 +19618,16 @@ export default function App(){
       // Load the current cloud count. A load failure means we can't verify — keep
       // the marker and retry; never clear it on uncertainty.
       let cloudCount=null;
-      try{ cloudCount=(await loadCatalogueCloud()).length; }
-      catch(e){ if(local.length>0) markCatalogueBackupPending(LS,{count:local.length}); return {ok:false,reason:"load-failed"}; }
+      // Cheap count() instead of reading every product just to measure the cloud.
+      try{ cloudCount=await getCatalogueCount(lk); }
+      catch(e){ cloudCount=null; }
+      if(cloudCount==null){ if(local.length>0) markCatalogueBackupPending(LS,{count:local.length}); return {ok:false,reason:"load-failed"}; }
       const d=catalogueBackupDecision({localCount:local.length,cloudCount,pending,online});
       if(d.action==="already-safe"){ try{ setCatalogueSubEnabled(true); }catch(_){}; clearCatalogueBackupPending(LS); return {ok:true,reason:"already-safe",cloud:cloudCount,local:local.length}; }
       // d.action==="backup": push every product, then VERIFY by re-reading the count.
       try{
         await backfillCatalogue(local);
-        let after=null; try{ after=(await loadCatalogueCloud()).length; }catch(_){ after=null; }
+        let after=null; try{ after=await getCatalogueCount(lk); }catch(_){ after=null; }
         if(after!=null && after>=local.length){
           try{ setCatalogueSubEnabled(true); }catch(_){}
           clearCatalogueBackupPending(LS);
