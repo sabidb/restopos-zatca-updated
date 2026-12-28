@@ -5,7 +5,7 @@ import {
   initCatalogueCloud, setCatalogueLicense,
   persistItem, removeItem, loadAllItems, backfillCatalogue,
   catalogueCloud, buildBarcodeIndex, CATALOGUE_COLL, retryPendingCatalogueWrites,
-  getPendingCatalogueWrites, getCatalogueIdSets, purgeOldTombstones,
+  getPendingCatalogueWrites, getCatalogueIdSets, purgeOldTombstones, getCatalogueCount,
 } from "./catalogueCloud.js";
 
 function mockFb() {
@@ -30,6 +30,21 @@ function mockFb() {
         set: (ref, data) => ops.push([ref.__path, data]),
         commit: async () => { for (const [p, d] of ops) store.set(p, d); },
       };
+    },
+    where: (field, op, val) => ({ __where: [field, op, val] }),
+    query: (collRef, ...conds) => ({ __coll: collRef.__coll, __conds: conds }),
+    getCountFromServer: async ref => {
+      const coll = ref.__coll;
+      const conds = ref.__conds || [];
+      const prefix = coll + "/";
+      const rows = [...store.entries()]
+        .filter(([p]) => p.startsWith(prefix) && !p.slice(prefix.length).includes("/"))
+        .map(([, data]) => data);
+      const matched = rows.filter(d => conds.every(c => {
+        const [f, op, v] = c.__where;
+        return op === "==" ? d[f] === v : true;
+      }));
+      return { data: () => ({ count: matched.length }) };
     },
     _store: store,
   };
@@ -207,4 +222,23 @@ test("a newer product edit queued during an in-flight write is applied last", as
   await Promise.all([firstWrite, secondWrite]);
   assert.equal((await loadAllItems())[0].name, "New");
   assert.equal((await getPendingCatalogueWrites()).length, 0);
+});
+
+test("getCatalogueCount returns the live item count (total minus tombstones) without a full read", async () => {
+  await persistItem({ id: 1, name: "A" });
+  await persistItem({ id: 2, name: "B" });
+  await persistItem({ id: 3, name: "C" });
+  // Seed a tombstone directly (isDeleted) — removeItem goes through the outbox.
+  fb._store.set(`client_data/LK1/${CATALOGUE_COLL}/3`, { id: 3, isDeleted: true });
+  assert.equal(await getCatalogueCount("LK1"), 2); // 3 docs, 1 tombstone => 2 live
+  // Must match what loadAllItems actually returns (live only).
+  assert.equal((await loadAllItems()).length, 2);
+});
+
+test("getCatalogueCount returns null when count() is not available, so callers fall back to a full read", async () => {
+  const noCount = mockFb();
+  delete noCount.getCountFromServer;
+  initCatalogueCloud({ ...noCount, outbox });
+  setCatalogueLicense("LK1");
+  assert.equal(await getCatalogueCount("LK1"), null);
 });

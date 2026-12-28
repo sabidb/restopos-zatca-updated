@@ -207,6 +207,32 @@ export async function loadAllItems() {
   }
 }
 
+// Cheap LIVE document count of the cloud catalogue via Firestore's count()
+// aggregation (~1 read per 1000 docs, versus one read per document for a full
+// load). loadAllItems() returns live items only (isDeleted !== true), so to be
+// comparable this subtracts the tombstone count from the total — two tiny
+// aggregations instead of pulling every document. Returns null when counting is
+// unavailable (handle not injected, old client, or an error) so callers fall
+// back to their previous full-read path and behaviour is unchanged.
+export async function getCatalogueCount(license = _lk) {
+  if (!fb || !fb.db || !license) return null;
+  if (typeof fb.getCountFromServer !== "function") return null; // older injection → caller falls back
+  try {
+    const coll = fb.collection(fb.db, "client_data", license, CATALOGUE_COLL);
+    const total = (await fb.getCountFromServer(coll)).data().count;
+    let deleted = 0;
+    // Tombstones carry isDeleted === true; live items have it false or absent.
+    if (typeof fb.query === "function" && typeof fb.where === "function") {
+      deleted = (await fb.getCountFromServer(fb.query(coll, fb.where("isDeleted", "==", true)))).data().count;
+    }
+    const live = Math.max(0, total - deleted);
+    return typeof live === "number" ? live : null;
+  } catch (e) {
+    console.warn("[Catalogue] count failed:", e?.message || e);
+    return null; // never block on a count; the caller reads fully instead
+  }
+}
+
 // Return the live and tombstoned product ids currently in the cloud
 // subcollection, in a single read. Callers that need to verify "is my local
 // catalogue backed up?" must treat a tombstoned id as accounted-for: a product

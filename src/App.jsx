@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { initializeApp } from "firebase/app";
-import { getFirestore, collection, query, where, getDocs, updateDoc, doc, addDoc, getDoc, onSnapshot, setDoc, deleteDoc, orderBy, limit, startAfter, arrayUnion, writeBatch, deleteField, connectFirestoreEmulator, runTransaction } from "firebase/firestore";
+import { getFirestore, collection, query, where, getDocs, updateDoc, doc, addDoc, getDoc, onSnapshot, setDoc, deleteDoc, orderBy, limit, startAfter, arrayUnion, writeBatch, deleteField, connectFirestoreEmulator, runTransaction, getCountFromServer } from "firebase/firestore";
 import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken, connectAuthEmulator } from "firebase/auth";
 import { getStorage, ref, uploadBytes, getDownloadURL } from "firebase/storage";
 import { isTrial, isTrialBuild, trialMeta, trialLicense, trialDaysLeft, trialExpired,
@@ -33,7 +33,7 @@ import { getDeviceInvoicePrefix, buildSaleInvoiceId, buildDraftInvoiceId, buildZ
 import { nextCellId as _gridNextCellId } from "./lib/gridNav.js";
 import { resolveKeyOnRestore as _resolveKeyOnRestore } from "./lib/syncMerge.js";
 import { initDeviceRegistry, claimDevicePrefix, isDeviceRegistryReady, newOwnerNonce } from "./lib/deviceRegistry.js";
-import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, backfillCatalogue, retryPendingCatalogueWrites, getPendingCatalogueWrites, getCatalogueIdSets, purgeOldTombstones } from "./lib/catalogueCloud.js";
+import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, getCatalogueCount, backfillCatalogue, retryPendingCatalogueWrites, getPendingCatalogueWrites, getCatalogueIdSets, purgeOldTombstones } from "./lib/catalogueCloud.js";
 import { catalogueSubEnabled, setCatalogueSubEnabled, CATALOGUE_FLAG_KEY } from "./lib/catalogueFlag.js";
 import { markBackupPending as markCatalogueBackupPending, readBackupPending as readCatalogueBackupPending, clearBackupPending as clearCatalogueBackupPending, backupDecision as catalogueBackupDecision } from "./lib/catalogueBackup.js";
 import { initPurchaseStore, setPurchaseInvoicesLocal, loadPurchaseInvoices, flushPurchaseSync, subscribePurchaseChanges, getPurchaseRevision } from "./lib/purchaseStore.js";
@@ -175,7 +175,7 @@ initCloudArchive({ db, doc, collection, setDoc, getDoc, getDocs, query, where, o
 // R1 — optional catalogue subcollection (one doc per product), for tenants whose
 // catalogue is too large for the 350 KB client_data blob. OFF by default; the
 // operator backfills and flips restopos_catalogue_subcollection during cutover.
-initCatalogueCloud({ db, doc, setDoc, deleteDoc, collection, getDocs, writeBatch });
+initCatalogueCloud({ db, doc, setDoc, deleteDoc, collection, getDocs, writeBatch, getCountFromServer, query, where });
 // Per-licence (admin/server flag) OR synced account flag OR per-device override.
 function catalogueSubOn(){ return catalogueSubEnabled(); }
 // Make a freshly IMPORTED catalogue durable in the SAME session, instead of
@@ -2360,15 +2360,24 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.21.1";
-const APP_VERSION_FULL="RestoPOS v29.21.1 · ZATCA Phase 2";
+const APP_VERSION="v29.21.2";
+const APP_VERSION_FULL="RestoPOS v29.21.2 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
+    version:"v29.21.2",
+    date:"28 Dec 2026",
+    badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "⚡ Another running-cost saving for shops with a large product list: when the till starts up it used to re-download your entire product list from the cloud every time, just to check nothing was missing. It now checks the count first and only downloads the full list when something has actually changed — a big cut in cloud usage on busy tills. Your products still load and back up exactly as before.",
+    ],
+  },
+  {
     version:"v29.21.1",
     date:"22 Dec 2026",
-    badge:"Latest",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "⚡ Follow-up to the running-cost fix: if the automatic catalogue backup ever hit an error, it could get stuck re-checking every product every few minutes. It now waits before retrying, so a stuck backup can no longer quietly run up cloud costs. Your products are still backed up the moment you add or edit them.",
@@ -19356,10 +19365,25 @@ export default function App(){
     const lk=license?.licenseKey||LS.get("restopos_license_v2")?.licenseKey;
     if(!lk) return {ok:false,reason:"no-license"};
     setCatalogueLicense(lk);
+    const localLen=(LS.get("restopos_items")||[]).length;
+    // Cost guard: hydrate only ever PULLS when the cloud holds more products than
+    // this device (force: at least as many). A cheap count() tells us the cloud's
+    // live item count without reading every document — so when the cloud can't
+    // have more than we already hold, we skip the full per-document read entirely.
+    // This is the common case on a healthy till and was previously a full read of
+    // the whole catalogue on EVERY boot. A null count (old client / error) falls
+    // through to the full read, so behaviour is unchanged where counting fails.
+    if(!force){
+      try{
+        const cloudCount=await getCatalogueCount(lk);
+        if(cloudCount!=null && cloudCount<=localLen){
+          return {ok:true,changed:false,cloud:cloudCount,local:localLen,viaCount:true};
+        }
+      }catch(e){ /* fall through to the full read */ }
+    }
     let cloudItems=[];
     try{ cloudItems=await loadCatalogueCloud(); }
     catch(e){ return {ok:false,reason:"load-failed",error:e&&e.message}; }
-    const localLen=(LS.get("restopos_items")||[]).length;
     const cloudLen=cloudItems.length;
     const apply=force ? (cloudLen>0 && cloudLen>=localLen) : (cloudLen>localLen);
     if(apply){
