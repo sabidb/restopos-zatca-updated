@@ -31,6 +31,10 @@ import { logActivity } from "./lib/activity.js";
 import { initSync, debouncedSync, syncKeyToFirestore, getSyncStatus, retryPendingSync } from "./lib/sync.js";
 import { getDeviceInvoicePrefix, buildSaleInvoiceId, buildDraftInvoiceId, buildZatcaInvoiceNumber, DEVICE_INVOICE_PREFIX_KEY } from "./lib/saleId.js";
 import { nextCellId as _gridNextCellId } from "./lib/gridNav.js";
+import { touchedLine } from "./lib/cartScroll.js";
+import { needsDriver } from "./lib/receiptRaster.js";
+import { receiptToEscPos, receiptToSlices, drawQrMatrix } from "./lib/receiptRender.js";
+import { mergeDeviceStatus, unconfirmedInvoices, reconcile as reconcileZatca, pruneQueue, isUnsent, isSignedQR, setupReminder, withinMs, zatcaLine, zatcaLineTax, zatcaIssueTime } from "./lib/zatcaSync.js";
 import { resolveKeyOnRestore as _resolveKeyOnRestore } from "./lib/syncMerge.js";
 import { initDeviceRegistry, claimDevicePrefix, isDeviceRegistryReady, newOwnerNonce } from "./lib/deviceRegistry.js";
 import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, getCatalogueCount, backfillCatalogue, retryPendingCatalogueWrites, getPendingCatalogueWrites, getCatalogueIdSets, purgeOldTombstones } from "./lib/catalogueCloud.js";
@@ -268,8 +272,11 @@ async function zatcaAuthHeaders() {
   try {
     // Prefer the current signed-in user (after login this is the licenseKey
     // custom-token user); fall back to ensuring an anonymous device session.
-    const user = auth.currentUser || await ensureSignedIn();
-    if (user) headers.Authorization = `Bearer ${await user.getIdToken()}`;
+    // Bounded: with a dead connection these can wait forever, and the caller
+    // would hold its invoice "in progress" until the app is reloaded.
+    const user = auth.currentUser || await withinMs(ensureSignedIn(), 15000);
+    const token = user && await withinMs(user.getIdToken(), 15000);
+    if (token) headers.Authorization = `Bearer ${token}`;
   } catch (e) { console.warn("[ZATCA] could not attach auth token:", e.message); }
   return headers;
 }
@@ -698,15 +705,29 @@ const invoiceStorage = {
 
 if (typeof window !== "undefined") { window.__restoposDebug.invoiceStorage = invoiceStorage; }
 
+const ZATCA_QUEUE_SENT_KEY="zatca_queue_sent_total"; // sent entries already pruned from the queue
 const fatooraQueue = {
-  enqueue(inv) { const q=this.getQueue(); q.push({invoice_number:inv.invoice_number,queued_at:new Date().toISOString(),attempts:0,status:"pending"}); safeSet(ZATCA_QUEUE_KEY,q); },
+  // Sent entries are dropped after a week (only counted), so the queue holds
+  // what is still owed rather than every sale this till ever made.
+  save(q) {
+    const kept=pruneQueue(q);
+    if(kept.length<q.length)safeSet(ZATCA_QUEUE_SENT_KEY,String(this.prunedCount()+q.length-kept.length));
+    safeSet(ZATCA_QUEUE_KEY,kept);
+  },
+  prunedCount() { return parseInt(localStorage.getItem(ZATCA_QUEUE_SENT_KEY)||"0",10)||0; },
+  enqueue(inv) { const q=this.getQueue(); q.push({invoice_number:inv.invoice_number,queued_at:new Date().toISOString(),attempts:0,status:"pending"}); this.save(q); },
   getQueue() { try{return JSON.parse(localStorage.getItem(ZATCA_QUEUE_KEY)||"[]");}catch{return[];} },
-  markSent(n) { safeSet(ZATCA_QUEUE_KEY,this.getQueue().map(q=>q.invoice_number===n?{...q,status:"reported",sent_at:new Date().toISOString()}:q)); },
-  markFailed(n) { safeSet(ZATCA_QUEUE_KEY,this.getQueue().map(q=>q.invoice_number===n?{...q,status:"failed",attempts:(q.attempts||0)+1}:q)); },
-  getUrgent() { const cutoff=Date.now()-23*60*60*1000; return this.getQueue().filter(q=>q.status!=="reported"&&new Date(q.queued_at).getTime()<cutoff); },
+  patch(n,fn) { this.save(this.getQueue().map(q=>q.invoice_number===n?{...q,...fn(q)}:q)); },
+  markSent(n) { this.patch(n,()=>({status:"reported",sent_at:new Date().toISOString()})); },
+  markFailed(n) { this.patch(n,q=>({status:"failed",attempts:(q.attempts||0)+1})); },
+  // ZATCA itself refused the document. Resending it cannot succeed, so it stops
+  // being retried and is shown separately instead of looking "pending" forever.
+  markRejected(n) { this.patch(n,()=>({status:"rejected"})); },
+  getRejected() { return this.getQueue().filter(q=>q.status==="rejected"); },
+  getUrgent() { const cutoff=Date.now()-23*60*60*1000; return this.getQueue().filter(q=>isUnsent(q)&&new Date(q.queued_at).getTime()<cutoff); },
   // Past the 24-hour ZATCA reporting window — a real compliance miss, not just
   // "approaching". A subset of getUrgent(); surfaced as its own critical alert.
-  getOverdue() { const cutoff=Date.now()-24*60*60*1000; return this.getQueue().filter(q=>q.status!=="reported"&&new Date(q.queued_at).getTime()<cutoff); }
+  getOverdue() { const cutoff=Date.now()-24*60*60*1000; return this.getQueue().filter(q=>isUnsent(q)&&new Date(q.queued_at).getTime()<cutoff); }
 };
 
 // Whether this terminal has completed ZATCA Phase 2 activation. A merchant
@@ -718,6 +739,66 @@ function isPhase2Active(){
   try{ return JSON.parse(localStorage.getItem("restopos_zatca_phase2_status")||"{}").productionReady===true; }
   catch{ return false; }
 }
+
+// Asks the ZATCA service whether this shop is activated and what became of this
+// till's unconfirmed invoices, and stores the answer. The service is the
+// authority: activation done on one till reaches every till, and a cleared
+// browser no longer goes quiet. Only a definite answer changes anything — being
+// offline never switches reporting off.
+const ZATCA_STATUS_EVENT="restopos-zatca-status";
+const ZATCA_STATUS_EVERY_MS=15*60*1000;
+let _phase2SyncAt=0,_phase2Syncing=null;
+function syncPhase2Status({force=false}={}){
+  if(TRIAL)return Promise.resolve();
+  if(_phase2Syncing)return _phase2Syncing;
+  if(!force&&Date.now()-_phase2SyncAt<ZATCA_STATUS_EVERY_MS)return Promise.resolve();
+  const lic=LS.get("restopos_license_v2");
+  if(!lic?.licenseKey||navigator.onLine===false||getBusinessType(lic)==="integration")return Promise.resolve();
+  _phase2Syncing=_syncPhase2Status(lic.licenseKey)
+    .catch(e=>console.warn("[ZATCA] status sync failed:",e?.message))
+    .finally(()=>{ _phase2Syncing=null; try{window.dispatchEvent(new Event(ZATCA_STATUS_EVENT));}catch(_){} });
+  return _phase2Syncing;
+}
+async function _syncPhase2Status(licenseKey){
+  const ask=async(serialNumbers)=>{
+    const res=await fetch(`${ZATCA_SERVICE_URL}/zatca/device-status`,{method:"POST",headers:await zatcaAuthHeaders(),
+      body:JSON.stringify({licenseKey,serialNumbers}),signal:_timeoutSignal(20000)});
+    const d=await res.json().catch(()=>({}));
+    return res.ok&&d.success===true&&typeof d.productionReady==="boolean"?d:null;
+  };
+  const first=await ask([]);
+  if(!first)return;
+  _phase2SyncAt=Date.now();
+  const status=mergeDeviceStatus(LS.get("restopos_zatca_phase2_status"),first);
+  LS.set("restopos_zatca_phase2_status",status);
+  if(!status.productionReady)return;
+  const open=unconfirmedInvoices(invoiceStorage.getAll(),{activatedAt:status.activatedAt,devicePrefix:getDeviceInvoicePrefix()});
+  for(let i=0;i<open.length;i+=30){
+    const asked=open.slice(i,i+30);
+    const d=await ask(asked.map(x=>x.invoice_number));
+    if(!d)return;
+    const r=reconcileZatca({invoices:invoiceStorage.getAll(),queue:fatooraQueue.getQueue(),asked,answers:d.invoices||{}});
+    if(!r.changed)continue;
+    safeSet(ZATCA_STORAGE_KEY,r.invoices);
+    fatooraQueue.save(r.queue);
+    if(r.backfilled)console.log(`[ZATCA] ${r.backfilled} unreported invoice(s) queued.`);
+    try{window.dispatchEvent(new Event("restopos-invoice"));}catch(_){}
+  }
+}
+function _timeoutSignal(ms){ return typeof AbortSignal!=="undefined"&&AbortSignal.timeout?AbortSignal.timeout(ms):undefined; }
+
+// One submission per invoice at a time: checkout, the background sync and the
+// manual button can all reach for the same one.
+const _zatcaInFlight=new Map();
+function submitToZatca(inv){
+  const n=inv.invoice_number;
+  if(!_zatcaInFlight.has(n)){
+    _zatcaInFlight.set(n,(inv.is_b2b?clearanceB2BInvoice(inv):reportToFatoora(inv)).finally(()=>_zatcaInFlight.delete(n)));
+  }
+  return _zatcaInFlight.get(n);
+}
+// How long a receipt waits for its signed QR before printing with the basic one.
+const ZATCA_SIGN_WAIT_MS=4000;
 
 // ── Invoice notifications ────────────────────────────────────────────────
 // Emitted after every ZATCA submission so the cashier can see what happened
@@ -758,8 +839,9 @@ function buildZatcaReportPayload(inv, licenseKey) {
     invoice: {
       document_type: isDebitNote ? "debit_note" : isCreditNote ? "credit_note" : "invoice",
       serial_number: inv.invoice_number,
-      issue_date: timestamp.slice(0, 10),
-      issue_time: timestamp.slice(11, 19),
+      // Saudi local time, as ZATCA reads it: a sale at 01:30 belongs to that day,
+      // not to the previous one as it would in UTC.
+      ...zatcaIssueTime(timestamp),
       payment_means_code: paymentMeansCode(inv.payMethod),
       // Both credit and debit notes must reference the original invoice and
       // state a reason (BR-KSA-17/56).
@@ -775,8 +857,7 @@ function buildZatcaReportPayload(inv, licenseKey) {
         // deliberately NOT rounded first: rounding each unit to two decimals and
         // then multiplying by quantity drifts from the gross the customer
         // actually paid, and ZATCA validates that the totals tie out.
-        tax_exclusive_price: it.price / 1.15,
-        VAT_percent: 0.15
+        ...zatcaLineTax(it, inv.tax_exemption_reason)
       }))
     }
   };
@@ -814,6 +895,7 @@ async function reportToFatoora(inv) {
     const res = await fetch(`${ZATCA_SERVICE_URL}/zatca/report`, {
       method: "POST",
       headers: await zatcaAuthHeaders(),
+      signal: _timeoutSignal(60000),
       body: JSON.stringify(payload)
     });
 
@@ -834,26 +916,34 @@ async function reportToFatoora(inv) {
     // not be reached. The customer's copy is fine to print and hand over — the
     // service retries in the background inside the 24-hour reporting window, so
     // this must NOT be treated as a failure or re-queued locally.
-    const queuedForRetry = data.queuedForRetry === true;
+    // The exception is `rejected`: ZATCA answered, and refused the document.
+    const rejected = data.rejected === true;
+    const queuedForRetry = data.queuedForRetry === true && !rejected;
+    const reported = !queuedForRetry && !rejected;
 
     // Persist signed hash + signed QR + signed XML back onto the stored invoice
     try {
       const all = invoiceStorage.getAll().map(i =>
         i.invoice_number === inv.invoice_number
-          ? { ...i, zatca_reported: !queuedForRetry, zatca_pending_report: queuedForRetry, phase: 2, icv: data.icv ?? i.icv, signed_invoice_hash: data.invoiceHash || i.invoice_hash_base64, signed_qr_string: data.qr || i.qr_string, signed_xml: data.signedXml || null }
+          ? { ...i, zatca_reported: reported, zatca_pending_report: queuedForRetry, zatca_rejected: rejected, zatca_error: rejected ? (data.error || null) : null, phase: 2, icv: data.icv ?? i.icv, signed_invoice_hash: data.invoiceHash || i.invoice_hash_base64, signed_qr_string: data.qr || i.qr_string, signed_xml: data.signedXml || null }
           : i
       );
       safeSet(ZATCA_STORAGE_KEY, all);
     } catch (e) { /* storage best-effort */ }
 
-    fatooraQueue.markSent(inv.invoice_number);
-    console.log(queuedForRetry
+    if (rejected) fatooraQueue.markRejected(inv.invoice_number);
+    else fatooraQueue.markSent(inv.invoice_number);
+    console.log(rejected ? `[ZATCA] Rejected: ${inv.invoice_number} ${data.error || ""}` : queuedForRetry
       ? `[ZATCA] Signed; reporting queued for retry: ${inv.invoice_number}`
       : `[ZATCA] Reported: ${inv.invoice_number} hash: ${data.invoiceHash}`);
     // Fix: merge the report result into the SAME Firestore doc created at generation time
     // (invoiceStorage.save), instead of addDoc'ing a second duplicate archive entry.
-    invoiceStorage.archiveToFirestore(inv,{signed_invoice_hash:data.invoiceHash||inv.invoice_hash_base64,signed_qr_string:data.qr||inv.qr_string,signed_xml:data.signedXml||null,icv:data.icv??inv.icv,zatca_reported:!queuedForRetry,zatca_pending_report:queuedForRetry,reported_at:new Date().toISOString()}).catch(()=>{});
-    notifyZatca(queuedForRetry
+    invoiceStorage.archiveToFirestore(inv,{signed_invoice_hash:data.invoiceHash||inv.invoice_hash_base64,signed_qr_string:data.qr||inv.qr_string,signed_xml:data.signedXml||null,icv:data.icv??inv.icv,zatca_reported:reported,zatca_pending_report:queuedForRetry,zatca_rejected:rejected,...(reported?{reported_at:new Date().toISOString()}:{})}).catch(()=>{});
+    notifyZatca(rejected
+      ? { level:"warning", title:"ZATCA rejected this invoice",
+          invoiceNumber:inv.invoice_number, icv:data.icv, kind:"B2C",
+          total:inv.total, lines:["Resending will not help. RestoPOS support can see the reason.", data.error || ""].filter(Boolean) }
+      : queuedForRetry
       ? { level:"warning", title:"Invoice signed — reporting queued",
           invoiceNumber:inv.invoice_number, icv:data.icv, kind:"B2C",
           total:inv.total, lines:["Valid to give the customer.","ZATCA unreachable; will retry automatically."] }
@@ -861,7 +951,7 @@ async function reportToFatoora(inv) {
           invoiceNumber:inv.invoice_number, icv:data.icv, kind:"B2C",
           total:inv.total, lines:[] });
 
-    return { success: true, invoiceHash: data.invoiceHash, qr: data.qr, icv: data.icv, queuedForRetry, reportError: queuedForRetry ? (data.error || null) : null };
+    return { success: true, invoiceHash: data.invoiceHash, qr: data.qr, icv: data.icv, queuedForRetry, rejected, reportError: !reported ? (data.error || null) : null };
   } catch (err) {
     console.error("[ZATCA] Report error:", err.message);
     fatooraQueue.markFailed(inv.invoice_number);
@@ -887,8 +977,9 @@ async function clearanceB2BInvoice(inv) {
   payload.invoice.buyer = {
     name: inv.buyer_name || "",
     vat_number: inv.buyer_vat || "",
-    id: inv.buyer_vat || "",
-    id_scheme: "TIN",
+    // A VAT number already identifies the buyer; repeating it as a TIN (a
+    // different, 10-digit number) draws a compliance warning from ZATCA.
+    ...(/^3\d{13}3$/.test(inv.buyer_vat||"") ? {} : { id: inv.buyer_vat || "", id_scheme: "TIN" }),
     address: {
       street: inv.buyer_street || inv.buyer_address || inv.customer_address || "",
       building: inv.buyer_building || "",
@@ -900,6 +991,7 @@ async function clearanceB2BInvoice(inv) {
   const res = await fetch(`${ZATCA_SERVICE_URL}/zatca/clearance`, {
     method: "POST",
     headers: await zatcaAuthHeaders(),
+    signal: _timeoutSignal(60000),
     body: JSON.stringify(payload)
   });
   const data = await res.json().catch(() => ({}));
@@ -984,9 +1076,11 @@ async function generateZATCAInvoice({seller_name,seller_vat,seller_address,selle
   // so an un-discounted 35.00 order still comes out to exactly 35.00.
   const grossInclusive = items.reduce((s,i)=>s+i.price*i.qty,0);
   const discountAmt = Math.max(0, Math.min(grossInclusive, parseFloat(discount)||0));
-  const discountFactor = grossInclusive>0 ? (grossInclusive-discountAmt)/grossInclusive : 1;
-  if(discountFactor!==1) items = items.map(i=>({...i,price:i.price*discountFactor}));
+  // Scaled to the ROUNDED total: fractions of a halala left in the lines would
+  // otherwise make the reported total differ from the receipt.
   const total = parseFloat((grossInclusive-discountAmt).toFixed(2));
+  const discountFactor = grossInclusive>0 ? total/grossInclusive : 1;
+  if(Math.abs(grossInclusive-total)>1e-9) items = items.map(i=>({...i,price:i.price*discountFactor}));
   // VAT is taken only on standard-rated lines; zero-rated/exempt lines carry 0.
   // For an all-standard order this equals vatFromInclusive(total) exactly.
   const vat_amount = cartVat(items).vat;
@@ -1020,19 +1114,25 @@ async function generateZATCAInvoice({seller_name,seller_vat,seller_address,selle
 // Returns true when a credit note was generated, false when the sale never had
 // a ZATCA invoice to reverse (e.g. a draft or a pre-ZATCA sale), so the caller
 // can still mark it voided locally without touching the tax record.
+// Notes are sent straight away; if that fails they stay queued like any invoice.
+function sendZatcaNote(note){
+  if(isPhase2Active()&&navigator.onLine!==false) submitToZatca(note).catch(e=>console.warn("[ZATCA] note stays queued:",e.message));
+}
 async function issueZatcaCreditNoteForSale(sale, reason) {
   const zatcaNo = sale?.zatcaInvoiceNumber || sale?.voucher || sale?.displayNumber || null;
   const origInv = zatcaNo ? invoiceStorage.getOne(zatcaNo) : null;
   if (!zatcaNo && !origInv) return false;
   const lic = LS.get("restopos_license_v2");
   const comp = LS.get("restopos_company") || {};
-  await generateZATCAInvoice({
+  const note = await generateZATCAInvoice({
     seller_name: lic?.businessName || "",
     seller_vat: lic?.vatNumber || "",
     seller_address: lic?.address || "Riyadh",
     seller_cr: lic?.crNumber || "",
     seller_city: comp?.city || "",
-    items: (origInv?.items || sale?.items || []).map(i => ({ name: i.name, price: i.price, qty: i.qty })),
+    items: (origInv?.items || sale?.items || []).map(zatcaLine),
+    // Stored invoice lines already have the discount in them; the sale's do not.
+    discount: origInv ? 0 : (sale?.discount || 0),
     is_credit_note: true,
     original_invoice_number: zatcaNo || sale?.id,
     credit_note_reason: reason || "Sale reversed",
@@ -1046,12 +1146,13 @@ async function issueZatcaCreditNoteForSale(sale, reason) {
     buyer_postal_code: origInv?.buyer_postal_code || "",
     payMethod: sale?.payMethod || "Cash",
   });
+  sendZatcaNote(note);
   return true;
 }
 
 const zatcaUtils = {
   validateVATNumber(v){return /^3\d{14}$/.test(v);},
-  getQueueStatus(){const q=fatooraQueue.getQueue();return{total:q.length,reported:q.filter(x=>x.status==="reported").length,pending:q.filter(x=>x.status==="pending").length,urgent:fatooraQueue.getUrgent().length,overdue:fatooraQueue.getOverdue().length};},
+  getQueueStatus(){const q=fatooraQueue.getQueue();const sent=fatooraQueue.prunedCount();return{total:q.length+sent,reported:sent+q.filter(x=>x.status==="reported").length,rejected:q.filter(x=>x.status==="rejected").length,pending:q.filter(x=>x.status==="pending").length,urgent:fatooraQueue.getUrgent().length,overdue:fatooraQueue.getOverdue().length};},
   downloadXML(inv){const xml=inv.signed_xml||generateUBLXML(inv);const blob=new Blob([xml],{type:"application/xml"});const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download=`${inv.invoice_number}${inv.signed_xml?"_signed":""}.xml`;a.click();URL.revokeObjectURL(url);},
   getAllInvoices(){return invoiceStorage.getAll();}
 };
@@ -1072,39 +1173,29 @@ function QRCodeDisplay({data,size=140}){
 }
 
 // Generate a QR code as a PNG data-URL (for embedding into printed/QZ HTML).
+// Drawn from the QR's own grid so every module is a whole number of pixels; the
+// receipt printer then prints that exact grid instead of a rescaled picture.
 // Returns a Promise that resolves to a data-URL string ("" on failure).
-function makeQRDataURL(qrData,size=240){
+function makeQRDataURL(qrData){
   return new Promise((resolve)=>{
     if(!qrData){resolve("");return;}
-    function gen(){
+    const gen=()=>{
       try{
-        const tempDiv=document.createElement("div");
-        tempDiv.style.cssText="position:absolute;left:-9999px;top:-9999px;width:"+size+"px;height:"+size+"px;";
-        document.body.appendChild(tempDiv);
-        new window.QRCode(tempDiv,{text:qrData,width:size,height:size,colorDark:"#000000",colorLight:"#ffffff",correctLevel:window.QRCode?.CorrectLevel?.M});
-        // qrcodejs renders into a <canvas> (and/or <img>) asynchronously — wait a tick
-        setTimeout(()=>{
-          let src="";
-          try{
-            const canvas=tempDiv.querySelector("canvas");
-            const img=tempDiv.querySelector("img");
-            if(canvas)src=canvas.toDataURL("image/png");
-            else if(img&&img.src)src=img.src;
-          }catch(e){}
-          try{document.body.removeChild(tempDiv);}catch(e){}
-          resolve(src);
-        },140);
-      }catch(e){resolve("");}
-    }
-    if(window.QRCode){gen();}
-    else{
-      const s=document.createElement("script");
-      s.src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js";
-      s.onload=()=>setTimeout(gen,160);
-      s.onerror=()=>resolve("");
-      document.head.appendChild(s);
-    }
+        const code=new window.QRCode(document.createElement("div"),{text:qrData,width:64,height:64,correctLevel:window.QRCode.CorrectLevel.M})._oQRCode;
+        resolve(drawQrMatrix(code.getModuleCount(),(r,c)=>code.isDark(r,c)));
+      }catch(e){console.warn("[QR]",e);resolve("");}
+    };
+    if(window.QRCode){gen();return;}
+    const s=document.createElement("script");
+    s.src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js";
+    s.onload=gen;
+    s.onerror=()=>resolve("");
+    document.head.appendChild(s);
   });
+}
+// What a receipt may say under its QR: Phase 2 only when the code is signed.
+function _qrCaption(zatcaInvoice){
+  return isSignedQR(zatcaInvoice?.signed_qr_string||zatcaInvoice?.qr_string)?"ZATCA PHASE 2 · QR":"ZATCA QR";
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1118,9 +1209,9 @@ function ZATCAInvoiceHistory(){
     window.addEventListener("restopos-invoice",onInv);
     return()=>window.removeEventListener("restopos-invoice",onInv);
   },[]);
-  async function handleReportToFatoora(inv){setReporting(inv.invoice_number);try{const r=await reportToFatoora(inv);const allInv=invoiceStorage.getAll().map(i=>i.invoice_number===inv.invoice_number?{...i,zatca_reported:!r.queuedForRetry,zatca_pending_report:!!r.queuedForRetry}:i);safeSet("zatca_invoices_v2",allInv);setInvoices(allInv);setQueue(fatooraQueue.getQueue());alert(r.queuedForRetry?`✅ Invoice ${inv.invoice_number} signed and valid to give the customer.\n\nZATCA could not be reached just now — reporting will retry automatically within the 24-hour window. No action needed.`:`✅ Invoice ${inv.invoice_number} reported to FATOORA successfully.`);}catch(e){alert("Failed to report: "+e.message);}setReporting(null);}
+  async function handleReportToFatoora(inv){setReporting(inv.invoice_number);try{const r=await submitToZatca(inv);setInvoices(invoiceStorage.getAll());setQueue(fatooraQueue.getQueue());alert(r.rejected?`❌ ZATCA rejected invoice ${inv.invoice_number}.\n\n${r.reportError||""}\n\nSending it again will not help — contact RestoPOS support.`:r.queuedForRetry?`✅ Invoice ${inv.invoice_number} signed and valid to give the customer.\n\nZATCA could not be reached just now — reporting will retry automatically within the 24-hour window. No action needed.`:`✅ Invoice ${inv.invoice_number} reported to FATOORA successfully.`);}catch(e){alert("Failed to report: "+e.message);}setReporting(null);}
   // Fix #10: B2B clearance handler
-  async function handleClearanceB2B(inv){setReporting(inv.invoice_number);try{await clearanceB2BInvoice(inv);const allInv=invoiceStorage.getAll().map(i=>i.invoice_number===inv.invoice_number?{...i,zatca_reported:true,zatca_cleared:true}:i);safeSet("zatca_invoices_v2",allInv);setInvoices(allInv);setQueue(fatooraQueue.getQueue());alert(`✅ B2B Invoice ${inv.invoice_number} cleared by ZATCA. You may now share it with the buyer.`);}catch(e){alert("Clearance failed: "+e.message);}setReporting(null);}
+  async function handleClearanceB2B(inv){setReporting(inv.invoice_number);try{await submitToZatca(inv);const allInv=invoiceStorage.getAll().map(i=>i.invoice_number===inv.invoice_number?{...i,zatca_reported:true,zatca_cleared:true}:i);safeSet("zatca_invoices_v2",allInv);setInvoices(allInv);setQueue(fatooraQueue.getQueue());alert(`✅ B2B Invoice ${inv.invoice_number} cleared by ZATCA. You may now share it with the buyer.`);}catch(e){alert("Clearance failed: "+e.message);}setReporting(null);}
   const urgent=queue.filter(q=>q.status!=="reported"&&new Date(q.queued_at).getTime()<Date.now()-23*60*60*1000);
 
   // ZATCA requires issued invoices to be retained, which only means anything if
@@ -2369,15 +2460,42 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.21.3";
-const APP_VERSION_FULL="RestoPOS v29.21.3 · ZATCA Phase 2";
+const APP_VERSION="v29.22.1";
+const APP_VERSION_FULL="RestoPOS v29.22.1 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
-    version:"v29.21.3",
+    version:"v29.22.1",
     date:"28 Dec 2026",
     badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "⚡ Lower running cost: the till no longer re-downloads your whole product list when nothing has changed — on startup or when you press Sync. Your products load and back up exactly as before.",
+    ],
+  },
+  {
+    version:"v29.22.0",
+    date:"26 Dec 2026",
+    badge:"",
+    badgeColor:"#10b981",
+    notes:[
+      "🧾 Long bills now print full-width and sharp, from the first item to the last. They used to get narrower and blurry the more items they had. English, Arabic and the QR code are all printed at the printer's own quality.",
+      "⬇️ Supermarket till: when the list is full, it now scrolls to the item you just scanned and highlights it for a moment.",
+      "📡 ZATCA: bills are now reported the moment you save them, and the receipt carries the official signed QR. If the internet is slow, the till waits up to 4 seconds, prints anyway, and reports in the background.",
+      "🧮 ZATCA totals now match the receipt. Some bills used to be reported a few halalas lower than what the customer paid, which ZATCA can reject.",
+      "💊 Zero-rated and exempt products are now reported to ZATCA as 0% VAT, and the receipt shows the right VAT. Sales after midnight are reported on the correct day.",
+      "↩️ Refunds and extra charges are sent to ZATCA straight away.",
+      "🔎 Fast scanning on a slow computer no longer loses the first digit of a barcode.",
+      "🔗 ZATCA setup now covers the whole shop. Finish it once on one till and every other till starts reporting by itself, even after clearing the browser.",
+      "⚠️ If your one-time ZATCA setup is not finished, a reminder stays at the top of the screen and tells you the next step. It never stops you from billing.",
+      "🖨️ New in Advanced → QZ Tray → Print quality: a 60-item test bill, and an option to open the cash drawer after a cash bill. If your drawer used to open through the Windows printer settings, switch this option on.",
+    ],
+  },
+  {
+    version:"v29.21.3",
+    date:"28 Dec 2026",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "⚡ Bigger running-cost saving: the till had a second place that re-downloaded your whole product list — on every startup and every time you pressed Sync — even when nothing had changed. It now checks the count first and only downloads when products were actually added, the same way the startup check already does. Your products load and back up exactly as before; this just stops the repeated full downloads that were driving up cloud usage.",
@@ -4293,7 +4411,7 @@ function PayKeyboard(){
   );
 }
 
-function PaymentModal({total,subtotal,vat,promos,onConfirm,onClose,license,vno=1,kotNo=1,customers=[],customerName:initCustName="",customerPhone:initCustPhone="",orderType:initOrderType="takeaway",defaultMethod="Cash"}){
+function PaymentModal({standardGross,total,subtotal,vat,promos,onConfirm,onClose,license,vno=1,kotNo=1,customers=[],customerName:initCustName="",customerPhone:initCustPhone="",orderType:initOrderType="takeaway",defaultMethod="Cash"}){
   // ── State ────────────────────────────────────────────────────────
   const [method,setMethod]=useState(defaultMethod||"Cash");
   const [cashGiven,setCashGiven]=useState("");
@@ -4395,8 +4513,10 @@ function PaymentModal({total,subtotal,vat,promos,onConfirm,onClose,license,vno=1
   // the discount (which is computed on the subtotal, unchanged), then derive VAT
   // from the resulting inclusive amount with 15/115 so everything stays consistent.
   const finalTotal=totalAfterDiscount(_origTotal,totalDiscountAmt);
-  const finalVat=vatFromInclusive(finalTotal);
-  const discountedSubtotal=netFromInclusive(finalTotal);
+  // Only the standard-rated share of the bill carries VAT.
+  const _allStandard=standardGross===undefined||Math.abs(standardGross-_origTotal)<0.005||!(_origTotal>0);
+  const finalVat=vatFromInclusive(_allStandard?finalTotal:standardGross*finalTotal/_origTotal);
+  const discountedSubtotal=_allStandard?netFromInclusive(finalTotal):parseFloat((finalTotal-finalVat).toFixed(2));
 
   // Cash defaults to the EXACT amount automatically; user can still type a different amount.
   useEffect(()=>{
@@ -4904,7 +5024,7 @@ function PaymentModal({total,subtotal,vat,promos,onConfirm,onClose,license,vno=1
 // RECEIPT MODAL — iframe print, ZATCA invoice meta on receipt
 // ═══════════════════════════════════════════════════════════════════
 function ReceiptModal({order,license,zatcaInvoice,onClose}){
-  const qrData=zatcaInvoice?zatcaInvoice.qr_string:generatePhase1QR({sellerName:license.businessName,vatNumber:license.vatNumber,timestamp:new Date().toISOString(),total:order.total,vatAmount:order.vat});
+  const qrData=zatcaInvoice?(zatcaInvoice.signed_qr_string||zatcaInvoice.qr_string):generatePhase1QR({sellerName:license.businessName,vatNumber:license.vatNumber,timestamp:new Date().toISOString(),total:order.total,vatAmount:order.vat});
   const printFrameRef=useRef();
   const qrReady=useQRScript();
   const activeTemplate=LS.get("restopos_invoice_template")||"modern";
@@ -4920,21 +5040,9 @@ function ReceiptModal({order,license,zatcaInvoice,onClose}){
     return buildReceiptHTML(order,license,zatcaInvoice,invoiceFormat,qrImgSrc);
   }
 
-  function handleSaveInvoice(){
-    // Save invoice as HTML file for download — no printing required
-    function doSave(){
-      let qrImgSrc="";
-      try{
-        const tempDiv=document.createElement("div");
-        tempDiv.style.cssText="position:absolute;left:-9999px;top:-9999px;width:120px;height:120px;";
-        document.body.appendChild(tempDiv);
-        new window.QRCode(tempDiv,{text:qrData,width:110,height:110,colorDark:"#000000",colorLight:"#ffffff",correctLevel:window.QRCode?.CorrectLevel?.M});
-        const canvas=tempDiv.querySelector("canvas");
-        const img=tempDiv.querySelector("img");
-        if(canvas)qrImgSrc=canvas.toDataURL("image/png");
-        else if(img&&img.src)qrImgSrc=img.src;
-        document.body.removeChild(tempDiv);
-      }catch(e){console.warn("QR gen error:",e);}
+  async function handleSaveInvoice(){
+      // Save invoice as HTML file for download — no printing required
+      const qrImgSrc=await makeQRDataURL(qrData);
       const html=buildModalReceipt(qrImgSrc);
       const blob=new Blob([html],{type:"text/html"});
       const url=URL.createObjectURL(blob);
@@ -4942,38 +5050,14 @@ function ReceiptModal({order,license,zatcaInvoice,onClose}){
       // Record as saved in savedInvoices
       const saved=JSON.parse(localStorage.getItem("restopos_saved_invoices")||"[]");
       if(!saved.find(s=>s.id===order.id)){saved.unshift({...order,savedAt:new Date().toISOString(),zatcaInvoiceNumber:zatcaInvoice?.invoice_number||null});safeSet("restopos_saved_invoices",saved.slice(0,500));}
-    }
-    if(window.QRCode){doSave();}
-    else{const s=document.createElement("script");s.src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js";s.onload=()=>setTimeout(doSave,200);document.head.appendChild(s);}
   }
-  function handleThermalPrint(){
-    function doGenQR(){
-      let qrImgSrc="";
-      try{
-        const tempDiv=document.createElement("div");
-        tempDiv.style.cssText="position:absolute;left:-9999px;top:-9999px;width:120px;height:120px;";
-        document.body.appendChild(tempDiv);
-        new window.QRCode(tempDiv,{text:qrData,width:110,height:110,colorDark:"#000000",colorLight:"#ffffff",correctLevel:window.QRCode?.CorrectLevel?.M});
-        // QRCode renders async into an img tag (not canvas) in some builds — grab whichever exists
-        const canvas=tempDiv.querySelector("canvas");
-        const img=tempDiv.querySelector("img");
-        if(canvas)qrImgSrc=canvas.toDataURL("image/png");
-        else if(img&&img.src)qrImgSrc=img.src;
-        document.body.removeChild(tempDiv);
-      }catch(e){console.warn("QR gen error:",e);}
+  async function handleThermalPrint(){
+      const qrImgSrc=await makeQRDataURL(qrData);
       const html=buildModalReceipt(qrImgSrc);
       const iframe=printFrameRef.current;
       const docW=iframe.contentDocument||iframe.contentWindow.document;
       docW.open();docW.write(html);docW.close();
       setTimeout(()=>{iframe.contentWindow.focus();iframe.contentWindow.print();},600);
-    }
-    if(window.QRCode){doGenQR();}
-    else{
-      const s=document.createElement("script");
-      s.src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js";
-      s.onload=()=>setTimeout(doGenQR,200);
-      document.head.appendChild(s);
-    }
   }
   return(
     <Modal title="🧾 Receipt" onClose={onClose} width={400}>
@@ -5010,7 +5094,7 @@ function ReceiptModal({order,license,zatcaInvoice,onClose}){
         <hr style={{border:"none",borderTop:"1px dashed #ccc",margin:"8px 0"}}/>
         {zatcaInvoice&&<div style={{fontSize:10,color:C.zatca,marginBottom:6}}><div>Invoice: <strong>{zatcaInvoice.invoice_number}</strong> · ICV: {zatcaInvoice.icv}</div><div style={{wordBreak:"break-all",fontSize:9,color:C.textLight}}>Hash: {zatcaInvoice.invoice_hash?.slice(0,24)}...</div></div>}
         <div style={{textAlign:"center"}}>
-          <div style={{fontSize:10,color:C.zatca,fontWeight:700,letterSpacing:"0.1em",marginBottom:6}}>⬛ ZATCA PHASE 2 · QR CODE</div>
+          <div style={{fontSize:10,color:C.zatca,fontWeight:700,letterSpacing:"0.1em",marginBottom:6}}>⬛ {_qrCaption(zatcaInvoice)} CODE</div>
           <div style={{display:"flex",justifyContent:"center",marginBottom:6}}><div style={{padding:6,background:"#fff",border:"1.5px solid #e0e0e0",borderRadius:8,display:"inline-block"}}><QRCodeDisplay data={qrData} size={110}/></div></div>
           <div style={{fontSize:9,color:"#aaa"}}>TLV Base64 encoded · Scan to verify</div>
           <div style={{marginTop:8,fontWeight:700,fontSize:13}}>Thank you! شكراً لزيارتكم</div>
@@ -5198,7 +5282,7 @@ function buildReceiptHTML(order,license,zatcaInvoice,fmt,qrImgSrc){
   }
   // ZATCA QR block — printed on every (non-draft) invoice. QR is ALWAYS auto-generated (legally required) — size is adjustable only.
   const qrBlock=qrImgSrc
-    ? `<div style="text-align:center;margin:8px 0">${zatcaInvoice?`<div style="font-size:${fontSize-3}px;color:#444;word-break:break-word">Invoice: ${_escHTML(zatcaInvoice.invoice_number||"")}${zatcaInvoice.icv?" · ICV: "+_escHTML(zatcaInvoice.icv):""}</div>`:""}<img src="${qrImgSrc}" style="width:${qrSize}px;height:${qrSize}px;max-width:100%;display:block;margin:4px auto"/><div style="font-size:${fontSize-3}px;font-weight:700;letter-spacing:.08em">ZATCA PHASE 2 · QR</div><div style="font-size:${fontSize-4}px;color:#777">TLV Base64 · Scan to verify</div></div>`
+    ? `<div style="text-align:center;margin:8px 0">${zatcaInvoice?`<div style="font-size:${fontSize-3}px;color:#444;word-break:break-word">Invoice: ${_escHTML(zatcaInvoice.invoice_number||"")}${zatcaInvoice.icv?" · ICV: "+_escHTML(zatcaInvoice.icv):""}</div>`:""}<img data-qr="1" src="${qrImgSrc}" style="width:${qrSize}px;height:${qrSize}px;max-width:100%;display:block;margin:4px auto"/><div style="font-size:${fontSize-3}px;font-weight:700;letter-spacing:.08em">${_qrCaption(zatcaInvoice)}</div><div style="font-size:${fontSize-4}px;color:#777">TLV Base64 · Scan to verify</div></div>`
     : "";
   return `<!DOCTYPE html><html><head><meta charset="UTF-8">
 <link href="https://fonts.googleapis.com/css2?family=Noto+Naskh+Arabic:wght@400;700&family=Tajawal:wght@400;700&family=Cairo:wght@400;700&family=Amiri:wght@400;700&family=Scheherazade+New:wght@400;700&display=swap" rel="stylesheet">
@@ -5562,7 +5646,7 @@ function buildPresetHTML(order,license,zatcaInvoice,fmt,qrImgSrc,opts){
     <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:${bodyFont-1}px"><span style="flex:1 1 auto;min-width:0">${_hideEn?_arSpan("(توازن)"):`Balance ${_arSpan("(توازن)")}`}</span><span style="flex:0 0 auto;white-space:nowrap;text-align:right">${(order.change||0).toFixed(2)}</span></div>`;
   // ── ZATCA QR (not on draft) ──
   const qrBlock=(!isDraft&&qrImgSrc)
-    ? `<div style="text-align:center;margin:8px 0"><img src="${qrImgSrc}" style="width:${qrSize}px;height:${qrSize}px;max-width:100%;display:block;margin:4px auto"/>${zatcaInvoice?.invoice_number?`<div style="font-size:${bodyFont-3}px;color:#000">Invoice: ${_escHTML(zatcaInvoice.invoice_number)}${zatcaInvoice.icv?" · ICV: "+_escHTML(zatcaInvoice.icv):""}</div>`:""}<div style="font-size:${bodyFont-4}px;color:#000">ZATCA Phase 2 · Scan to verify</div></div>`
+    ? `<div style="text-align:center;margin:8px 0"><img data-qr="1" src="${qrImgSrc}" style="width:${qrSize}px;height:${qrSize}px;max-width:100%;display:block;margin:4px auto"/>${zatcaInvoice?.invoice_number?`<div style="font-size:${bodyFont-3}px;color:#000">Invoice: ${_escHTML(zatcaInvoice.invoice_number)}${zatcaInvoice.icv?" · ICV: "+_escHTML(zatcaInvoice.icv):""}</div>`:""}<div style="font-size:${bodyFont-4}px;color:#000">${_qrCaption(zatcaInvoice)} · Scan to verify</div></div>`
     : "";
   const footerHTML=`<div style="text-align:center;margin-top:6px">
     ${footerAr?_arBlock("*** "+footerAr+" ***",bodyFont):""}
@@ -5939,6 +6023,32 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
     if(navRow==null) return;
     try{ posRootRef.current?.querySelector(`[data-pkrow="${navRow}"]`)?.scrollIntoView({block:"nearest"}); }catch(_){}
   },[navRow,navCol]);
+  // Bring the line a scan just added (or added to) into view, and flash it, so
+  // on a full screen the cashier always sees what was scanned.
+  const _prevCart=useRef({bill:activeBill,cart});
+  const _lastTouchedRow=useRef(-1);
+  useEffect(()=>{
+    const prev=_prevCart.current;
+    _prevCart.current={bill:activeBill,cart};
+    if(!superMode||prev.bill!==activeBill){ _lastTouchedRow.current=-1; return; }
+    const idx=touchedLine(prev.cart,cart);
+    _lastTouchedRow.current=idx;
+    const el=idx<0?null:posRootRef.current?.querySelector(`[data-pkrow="${idx}"]`);
+    if(!el||el.contains(document.activeElement)) return; // typing a quantity in this very line
+    el.scrollIntoView({block:"nearest"});
+    if(el.animate) el.animate([{backgroundColor:"#CDEFD9"},{backgroundColor:"#CDEFD9",offset:0.5},{}],{duration:900});
+  },[cart,activeBill,superMode]);
+  // A notice appearing above the till shrinks the list and would push that line
+  // back out of sight, so it is brought into view again when the list resizes.
+  useEffect(()=>{
+    const zone=superMode?posRootRef.current?.querySelector('[data-pkzone="cart"]'):null;
+    if(!zone||typeof ResizeObserver==="undefined") return;
+    const ro=new ResizeObserver(()=>{
+      if(_lastTouchedRow.current>=0) zone.querySelector(`[data-pkrow="${_lastTouchedRow.current}"]`)?.scrollIntoView({block:"nearest"});
+    });
+    ro.observe(zone);
+    return ()=>ro.disconnect();
+  },[superMode]);
   const removeCartRowAt=(idx)=>{
     const newLen=cart.length-1;
     setCart(prev=>prev.filter((_,i)=>i!==idx));
@@ -6174,7 +6284,9 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
     }
     function onKey(e){
       if(e.ctrlKey||e.metaKey||e.altKey)return;
-      const now=performance.now();
+      // When the key was sent, not when we got to it: on a busy till the two differ
+      // enough to split a scan and lose its first digit.
+      const now=e.timeStamp||performance.now();
       if(e.key==="Enter"){
         const code=buf.str;buf.str="";
         if(code.length>=MIN){e.preventDefault();e.stopPropagation();restoreField();scanToCartRef.current(code);}
@@ -6408,6 +6520,7 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
       }catch(e){console.warn("[CRM] Auto-save failed:",e);}
     }
     let zatcaInvForPrint=null;
+    let signing=null,signingSince=0; // the ZATCA submission this receipt may wait for
     if(treatAsDraft){
       // Save to separate draft invoices store
       try{
@@ -6424,7 +6537,7 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
           seller_address:license?.address||license?.city||"Riyadh",
           seller_cr:license?.crNumber||"",
           seller_city:(LS.get("restopos_company")?.city)||license?.city||"",
-          items:cart.map(c=>({name:c.name,price:c.price,qty:c.qty})),
+          items:cart.map(zatcaLine),
           discount:totalDiscountAmt||0,
           payMethod:method||"Cash",
           invoice_type:_isB2B?"B2B":"B2C",
@@ -6451,6 +6564,21 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
             LS.set("restopos_sales",_sl.map(s=>s.id===inv.id?{...s,zatcaInvoiceNumber:zatcaInv.invoice_number,voucher:zatcaInv.invoice_number,displayNumber:zatcaInv.invoice_number,qr_string:inv.qr_string,syncUpdatedAt:new Date().toISOString()}:s));
             setSales(prev=>prev.map(s=>s.id===inv.id?{...s,zatcaInvoiceNumber:zatcaInv.invoice_number,voucher:zatcaInv.invoice_number,displayNumber:zatcaInv.invoice_number,qr_string:inv.qr_string,syncUpdatedAt:new Date().toISOString()}:s));
           }catch(e){console.warn("[ReprintLink]",e.message);}
+        }
+        // Report straight away so the receipt can carry the signed QR. If it
+        // takes too long the customer gets the basic QR and this carries on in
+        // the background; either way reprints use the signed one.
+        if(isPhase2Active()&&navigator.onLine!==false){
+          signingSince=Date.now();
+          signing=submitToZatca(zatcaInv).then(r=>{
+            if(r?.qr){
+              const stamp=s=>s.id===inv.id?{...s,qr_string:r.qr,syncUpdatedAt:new Date().toISOString()}:s;
+              try{LS.set("restopos_sales",(LS.get("restopos_sales")||[]).map(stamp));}catch(e){console.warn("[ZATCA] signed QR not saved on the sale:",e.message);}
+              setSales(prev=>prev.map(stamp));
+              setLastZatcaInvoice(z=>z?.invoice_number===zatcaInv.invoice_number?{...z,signed_qr_string:r.qr,icv:r.icv??z.icv}:z);
+            }
+            return r;
+          }).catch(()=>null);
         }
       }catch(e){
         console.error("[ZATCA] generation failed:",e);
@@ -6564,9 +6692,13 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
       // Normal invoice print — QZ → ESC/POS → iframe (with ZATCA QR)
       const fmt=LS.get("restopos_invoice_format")||{};
       // Build the ZATCA QR as a PNG data-URL so it prints on every invoice
-      const qrStr=(zatcaInvForPrint&&zatcaInvForPrint.qr_string)||generatePhase1QR({sellerName:license?.businessName||"",vatNumber:license?.vatNumber||"",timestamp:new Date().toISOString(),total:inv.total,vatAmount:inv.vat});
+      if(signing){
+        const signed=await withinMs(signing,Math.max(0,ZATCA_SIGN_WAIT_MS-(Date.now()-signingSince)));
+        if(signed?.qr)zatcaInvForPrint={...zatcaInvForPrint,signed_qr_string:signed.qr,icv:signed.icv??zatcaInvForPrint.icv};
+      }
+      const qrStr=(zatcaInvForPrint&&(zatcaInvForPrint.signed_qr_string||zatcaInvForPrint.qr_string))||generatePhase1QR({sellerName:license?.businessName||"",vatNumber:license?.vatNumber||"",timestamp:new Date().toISOString(),total:inv.total,vatAmount:inv.vat});
       let qrImg="";
-      try{qrImg=await makeQRDataURL(qrStr,240);}catch(e){console.warn("[QR]",e);}
+      try{qrImg=await makeQRDataURL(qrStr);}catch(e){console.warn("[QR]",e);}
       const html=buildReceiptHTML(inv,license,zatcaInvForPrint,fmt,qrImg);
       let printed=false;
       let printMethod="";
@@ -6608,7 +6740,7 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
             await connectQZ();
           }
           if(isQZConnected()){
-            await printWithQZ(html,qzPrinter,fmt.paperWidth||"80mm");
+            await printWithQZ(html,qzPrinter,fmt.paperWidth||"80mm",{drawer:inv.payMethod==="Cash"||inv.payMethod==="Both"});
             printed=true;
             printMethod="QZ Tray";
           }
@@ -6816,7 +6948,7 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
       {cart.length===0
         ? <div style={{margin:"auto",textAlign:"center",color:C.textLight}}><div style={{fontSize:40,opacity:0.5}}>🛒</div><div style={{fontSize:14,marginTop:6}}>Scan an item to start</div></div>
         : cart.map((item,idx)=>(
-          <div key={idx} onClick={()=>setSelectedRow(idx===selectedRow?null:idx)}
+          <div key={idx} data-pkrow={idx} onClick={()=>setSelectedRow(idx===selectedRow?null:idx)}
             tabIndex={0} data-pknav="row" role="button" aria-label={`Line ${idx+1} ${item.name} — Enter to select`}
             onKeyDown={e=>{if(e.key==="Enter"){e.preventDefault();setSelectedRow(idx===selectedRow?null:idx);}}}
             style={{display:"flex",alignItems:"center",gap:10,padding:"11px 14px",borderRadius:10,cursor:"pointer",background:selectedRow===idx?C.primaryLight:"#fff",border:`1.5px solid ${selectedRow===idx?C.primary:C.border}`,boxShadow:idx===0&&selectedRow==null?`0 0 0 2px ${C.primary}22`:"none"}}>
@@ -7017,7 +7149,7 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
     // the panel is the first child below but renders on the right edge.
     <div style={{flex:1,display:"flex",flexDirection:"row-reverse",overflow:"hidden",background:C.bg}}>
       {/* RIGHT — totals + function keys (panel) */}
-      <div style={{width:268,flexShrink:0,background:"#fff",borderLeft:`1px solid ${C.border}`,display:"flex",flexDirection:"column",padding:14,gap:12,overflow:"hidden"}}>
+      <div style={{width:268,flexShrink:0,background:"#fff",borderLeft:`1px solid ${C.border}`,display:"flex",flexDirection:"column",padding:14,gap:12,overflowX:"hidden",overflowY:"auto"}}>
         <div style={{display:"flex",alignItems:"center",gap:8}}>
           <span style={{fontSize:18,fontWeight:900,color:C.primary}}>RestoPos</span>
           {superModeChip}
@@ -7070,7 +7202,7 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
     </div>
   );
   return(
-    <div ref={posRootRef} data-postill={superMode?"1":undefined} style={{display:"flex",height:`calc(100vh - ${TRIAL?82:52}px)`,overflow:"hidden"}}>
+    <div ref={posRootRef} data-postill={superMode?"1":undefined} style={{display:"flex",height:"100%",overflow:"hidden"}}>
       {superMode&&<style>{`[data-postill="1"] button:focus-visible,[data-postill="1"] input:focus-visible,[data-postill="1"] [data-pknav]:focus-visible,[data-postill="1"] button:focus,[data-postill="1"] [data-pknav]:focus{outline:3px solid ${C.primary};outline-offset:1px;border-radius:8px;box-shadow:0 0 0 4px ${C.primary}22;}`}</style>}
       {/* Previous Bills — step backward through printed invoices */}
       {showPrevBill&&(()=>{
@@ -7233,7 +7365,7 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
         }
       `}</style>
       <style>{`@keyframes slideDown{from{opacity:0;transform:translateX(-50%) translateY(-20px)}to{opacity:1;transform:translateX(-50%) translateY(0)}}`}</style>
-      {showPayment&&<PaymentModal total={total} subtotal={subtotal} vat={vat} promos={promos} license={license} vno={vno} kotNo={kotNo} customers={LS.get("restopos_customers")||[]} customerName={customerName} customerPhone={customerPhone} orderType={orderType} defaultMethod={superMode?(LS.get("restopos_pos_default_pay")||"Card"):"Cash"} onConfirm={confirmPayment} onClose={()=>setShowPayment(false)}/>}
+      {showPayment&&<PaymentModal standardGross={cartVat(cart).standardGross} total={total} subtotal={subtotal} vat={vat} promos={promos} license={license} vno={vno} kotNo={kotNo} customers={LS.get("restopos_customers")||[]} customerName={customerName} customerPhone={customerPhone} orderType={orderType} defaultMethod={superMode?(LS.get("restopos_pos_default_pay")||"Card"):"Cash"} onConfirm={confirmPayment} onClose={()=>setShowPayment(false)}/>}
       {showReceipt&&lastOrder&&<ReceiptModal order={lastOrder} license={license} zatcaInvoice={lastZatcaInvoice} onClose={()=>{setShowReceipt(false);setLastZatcaInvoice(null);}}/>}
       {/* ⚖ Weigh picker — pick a weighed product when there's no grid to tap (Layout A/C) */}
       {weighPick&&(
@@ -7612,7 +7744,7 @@ function GlobalScanPopup({items,active}){
     }
     function onKey(e){
       if(e.ctrlKey||e.metaKey||e.altKey)return;
-      const b=buf.current;const now=performance.now();
+      const b=buf.current;const now=e.timeStamp||performance.now();
       if(e.key==="Enter"){
         const code=b.str;b.str="";
         if(code.length>=MIN){e.preventDefault();e.stopPropagation();undoLeak(code);show(code);}
@@ -8173,7 +8305,7 @@ function PresetFormatTab({license,company}){
   const [previewQR,setPreviewQR]=useState("");
   useEffect(()=>{
     const tlv=generatePhase1QR({sellerName:license?.businessName||"Restaurant",vatNumber:license?.vatNumber||"300000000000003",timestamp:new Date().toISOString(),total:14.00,vatAmount:1.83});
-    makeQRDataURL(tlv,220).then(setPreviewQR).catch(()=>{});
+    makeQRDataURL(tlv).then(setPreviewQR).catch(()=>{});
   },[license]);
   const sampleOrder={
     id:"INV-001001",voucher:"44480",token:"5",kot:"5",user:"admin",
@@ -8681,7 +8813,7 @@ function InvoiceFormatTab({license,company,invoiceFormat,setInvoiceFormat}){
   const [previewQR,setPreviewQR]=useState("");
   useEffect(()=>{
     const sampleTLV=generatePhase1QR({sellerName:license?.businessName||"Restaurant",vatNumber:license?.vatNumber||"300000000000003",timestamp:new Date().toISOString(),total:43.70,vatAmount:5.70});
-    makeQRDataURL(sampleTLV,220).then(setPreviewQR).catch(()=>{});
+    makeQRDataURL(sampleTLV).then(setPreviewQR).catch(()=>{});
   },[license]);
   const previewSampleOrder={
     id:"INV-001001",date:TODAY,time:"12:00",type:"Takeaway",payMethod:"Cash",
@@ -10114,7 +10246,7 @@ async function reprintReceipt(sale,license){
   const fmt=LS.get("restopos_invoice_format")||{};
   const qrData=getStoredQRForSale(sale)||sale.qr_string||sale.signed_qr_string||"";
   let qrImg="";
-  if(qrData){ try{ qrImg=await makeQRDataURL(qrData,240); }catch(e){ console.warn("[reprint QR]",e); } }
+  if(qrData){ try{ qrImg=await makeQRDataURL(qrData); }catch(e){ console.warn("[reprint QR]",e); } }
   // Reconstruct the ZATCA invoice object (for ICV + number under the QR) from
   // history if available, else a minimal stand-in using the sale's stored data.
   const zatcaInv=(()=>{
@@ -10182,7 +10314,7 @@ function ReceiptPreview({sale,license}){
         const fmt=LS.get("restopos_invoice_format")||{};
         const qrData=getStoredQRForSale(sale)||sale.qr_string||sale.signed_qr_string||"";
         let qrImg="";
-        if(qrData){ try{ qrImg=await makeQRDataURL(qrData,240); }catch(e){} }
+        if(qrData){ try{ qrImg=await makeQRDataURL(qrData); }catch(e){} }
         const num=sale.zatcaInvoiceNumber||sale.displayNumber;
         let zatcaInv=null;
         if(num){ const rec=invoiceStorage.getOne(num); if(rec)zatcaInv=rec; }
@@ -10351,7 +10483,7 @@ function Transactions({sales,setSales,license,lang="en",autoSyncStatus=null,arch
             const comp=LS.get("restopos_company")||{};
             const zatcaNo=debitTarget.zatcaInvoiceNumber||debitTarget.voucher||debitTarget.displayNumber||debitTarget.id;
             const origInv=zatcaNo?invoiceStorage.getOne(zatcaNo):null;
-            await generateZATCAInvoice({
+            sendZatcaNote(await generateZATCAInvoice({
               seller_name:lic?.businessName||"",
               seller_vat:lic?.vatNumber||"",
               seller_address:lic?.address||"Riyadh",
@@ -10370,7 +10502,7 @@ function Transactions({sales,setSales,license,lang="en",autoSyncStatus=null,arch
               buyer_city:origInv?.buyer_city||"",
               buyer_postal_code:origInv?.buyer_postal_code||"",
               payMethod:debitTarget.payMethod||"Cash",
-            });
+            }));
             alert("✅ Debit note generated and queued for FATOORA reporting.");
           }catch(e){console.warn("[DebitNote]",e);alert("⚠️ Could not generate the debit note — retry from the ZATCA queue.");}
           setDebitBusy(false);setDebitTarget(null);setDebitReason("");setDebitAmount("");
@@ -14082,7 +14214,8 @@ const ZATCA_SETUP_STATUS_KEY = "restopos_zatca_phase2_status";
 const ZATCA_MANUAL_REVENUE_KEY = "restopos_zatca_manual_revenue";
 
 function ZATCASetup({license,sales=[]}){
-  const saved = LS.get(ZATCA_SETUP_STATUS_KEY) || {};
+  const [saved,setSaved] = useState(()=>LS.get(ZATCA_SETUP_STATUS_KEY) || {});
+  const [reonboard,setReonboard]=useState(false);
   const [otp,setOtp]=useState("");
   const [vatNumber,setVatNumber]=useState(license?.vatNumber||"");
   const [companyName,setCompanyName]=useState(license?.businessName||"");
@@ -14127,6 +14260,18 @@ function ZATCASetup({license,sales=[]}){
   };
   const regValues={companyName,vatNumber,crNumber,addrStreet,addrBuilding,addrAdditional,addrDistrict,addrCity,addrPostal};
   const regComplete=Object.entries(REG_CHECKS).every(([k,c])=>c.ok(regValues[k]));
+
+  // The service decides whether this shop is activated, whichever till did it.
+  useEffect(()=>{
+    const refresh=()=>{
+      const now=LS.get(ZATCA_SETUP_STATUS_KEY)||{};
+      setSaved(now);
+      setStatus(s=>now.productionReady?(s==="idle"?"activated":s):(s==="activated"?"idle":s));
+    };
+    window.addEventListener(ZATCA_STATUS_EVENT,refresh);
+    syncPhase2Status({force:true});
+    return()=>window.removeEventListener(ZATCA_STATUS_EVENT,refresh);
+  },[]);
 
   // Load whatever registration already exists, plus the admin's verdict.
   useEffect(()=>{
@@ -14285,7 +14430,7 @@ function ZATCASetup({license,sales=[]}){
       const res=await fetch(`${ZATCA_SERVICE_URL}/zatca/onboard`,{
         method:"POST",
         headers:await zatcaAuthHeaders(),
-        body:JSON.stringify({licenseKey:license.licenseKey,vatNumber,companyName,branchName,otp:otp.trim()})
+        body:JSON.stringify({licenseKey:license.licenseKey,vatNumber,companyName,branchName,otp:otp.trim(),reonboard})
       });
       const data=await res.json().catch(()=>({}));
       if(!res.ok||data.success!==true){clearInterval(stepTimer);throw new Error(data.error||`Service returned ${res.status}`);}
@@ -14304,6 +14449,8 @@ function ZATCASetup({license,sales=[]}){
       const actData=await act.json().catch(()=>({}));
 
       LS.set(ZATCA_SETUP_STATUS_KEY,{
+        ...(LS.get(ZATCA_SETUP_STATUS_KEY)||{}),
+        setupStep:act.ok&&actData.success===true?"done":"otp",
         activated:act.ok&&actData.success===true, branchName, vatNumber, companyName,
         activatedAt:new Date().toISOString(),
         complianceRequestId:data.complianceRequestId,
@@ -14328,7 +14475,10 @@ function ZATCASetup({license,sales=[]}){
 
       setProgressSteps(STEP_LABELS.map(l=>({label:l,status:"done"})));
       setCurrentStep("Complete");
+      setReonboard(false);
+      setSaved(LS.get(ZATCA_SETUP_STATUS_KEY)||{});
       setStatus("activated");
+      syncPhase2Status({force:true});
       setMsg("✅ Phase 2 fully activated. Your branch is certified with ZATCA and ready for live reporting.");
     }catch(e){
       clearInterval(stepTimer);
@@ -14449,27 +14599,30 @@ function ZATCASetup({license,sales=[]}){
         {status==="activated"?(
           <div style={{background:C.successLight,border:`1px solid ${C.success}44`,borderRadius:10,padding:16,marginTop:14}}>
             <div style={{fontWeight:800,color:C.success,fontSize:15,marginBottom:4}}>
-              {saved.productionReady?"✅ Phase 2 Fully Active (Production)":"✅ Phase 2 Active (Sandbox)"}
+              {saved.environment==="production"?"✅ Phase 2 Fully Active":`🧪 Phase 2 active in ZATCA test mode (${saved.environment||"sandbox"})`}
             </div>
             <div style={{fontSize:13,color:C.textMid,lineHeight:1.6}}>
               Branch: <strong>{saved.branchName||branchName}</strong><br/>
               VAT: <strong>{saved.vatNumber||vatNumber}</strong><br/>
-              Status: <strong style={{color:saved.productionReady?C.success:C.warning}}>{saved.productionReady?"Certified — live FATOORA reporting enabled":"Compliance cert only — awaiting production cert"}</strong>
+              Status: <strong style={{color:saved.productionReady?C.success:C.warning}}>{!saved.productionReady?"Compliance cert only — awaiting production cert":saved.environment==="production"?"Certified — every bill is reported to FATOORA automatically":"Test certificate — bills go to ZATCA's test system, not the real one"}</strong>
             </div>
             <div style={{fontSize:11,color:C.textLight,marginTop:8}}>Activated: {saved.activatedAt?new Date(saved.activatedAt).toLocaleString():"—"}</div>
             <div style={{display:"flex",gap:8,marginTop:12,flexWrap:"wrap"}}>
-              <button onClick={()=>{setStatus("idle");setMsg("");setProgressSteps([]);}} style={{background:"transparent",border:`1.5px solid ${C.border}`,borderRadius:8,padding:"8px 16px",color:C.textMid,fontFamily:"inherit",fontSize:12,fontWeight:600,cursor:"pointer"}}>Re-activate / Add branch</button>
+              <button onClick={()=>{
+                if(!window.confirm("Your setup is complete and does not need repeating.\n\nOnly continue if RestoPOS support asked you to, or your certificate is expiring. You will need a new OTP from the FATOORA portal, and it replaces the certificate used by every till.\n\nContinue?"))return;
+                setReonboard(true);setStatus("reonboard");setMsg("");setProgressSteps([]);}} style={{background:"transparent",border:`1.5px solid ${C.border}`,borderRadius:8,padding:"8px 16px",color:C.textMid,fontFamily:"inherit",fontSize:12,fontWeight:600,cursor:"pointer"}}>Renew with a new OTP</button>
             </div>
           </div>
         ):(
           <>
             <div style={{background:C.zatcaLight,border:`1px solid ${C.zatca}30`,borderRadius:10,padding:14,marginTop:14,fontSize:13,color:C.textMid,lineHeight:1.6}}>
-              <strong style={{color:C.zatca}}>How to activate:</strong>
+              <strong style={{color:C.zatca}}>How to activate — you do this once:</strong>
               <ol style={{margin:"8px 0 0 0",paddingLeft:18}}>
                 <li>Open the FATOORA portal and log in with your ZATCA (ERAD) account.</li>
                 <li>Go to <strong>Onboard New Solution / Generate OTP</strong>.</li>
                 <li>Copy the OTP code shown and paste it below, then tap Activate.</li>
               </ol>
+              <div style={{marginTop:8}}>That one login is all ZATCA needs. RestoPOS never sees or stores your Fatoora password. Afterwards every till of this shop reports its bills by itself.</div>
               <a href="https://fatoora.zatca.gov.sa" target="_blank" rel="noopener noreferrer" style={{display:"inline-block",marginTop:10,background:C.zatca,color:"#fff",padding:"9px 16px",borderRadius:8,fontSize:13,fontWeight:700,textDecoration:"none"}}>🌐 Open FATOORA Portal</a>
             </div>
 
@@ -14588,9 +14741,10 @@ function ZATCASetup({license,sales=[]}){
 // ═══════════════════════════════════════════════════════════════════
 // ADVANCED FINANCIAL REPORTS v15 — Balance Sheet, Cash Flow, Trial Balance, GL
 // ═══════════════════════════════════════════════════════════════════
-function FinancialReports({sales,items,license,lang="en",archiveIndex={},fetchCloudRange,cloudLoading,cloudError}){
+function FinancialReports({sales,items,license,lang="en",archiveIndex={},fetchCloudRange,cloudLoading,cloudError,openTab=null,onTabOpened}){
   const _t=s=>t(s,lang);
-  const [tab,setTab]=useState("balancesheet");
+  const [tab,setTab]=useState(openTab||"balancesheet");
+  useEffect(()=>{ if(openTab){ setTab(openTab); onTabOpened&&onTabOpened(); } },[openTab]);
   const [pushingFatoora,setPushingFatoora]=useState(false);
   const [period,setPeriod]=useState("quarter");
   const now=new Date();
@@ -14807,11 +14961,11 @@ function FinancialReports({sales,items,license,lang="en",archiveIndex={},fetchCl
           if(!confirm("Submit VAT report to ZATCA FATOORA for this period?\n\nThis will report all unreported invoices via the Railway microservice."))return;
           setPushingFatoora(true);
           try{
-            const unreported=invoiceStorage.getAll().filter(i=>!i.zatca_reported);
+            const unreported=isPhase2Active()?unconfirmedInvoices(invoiceStorage.getAll(),{activatedAt:LS.get("restopos_zatca_phase2_status")?.activatedAt,devicePrefix:getDeviceInvoicePrefix()}).filter(i=>!i.zatca_pending_report&&!i.zatca_rejected):[];
             let successCount=0; let failCount=0;
             for(const inv of unreported){
               try{
-                await reportToFatoora(inv);
+                await submitToZatca(inv);
                 successCount++;
               }catch(e){
                 console.warn("[VAT Push] Failed for",inv.invoice_number,e.message);
@@ -16185,7 +16339,7 @@ async function printReceiptEscPos(order,license){
   // ── ZATCA QR (native, scannable) ───────────────────────────────────
   try{
     const qrStr=(order.qr_string)||generatePhase1QR({sellerName:license.businessName||"",vatNumber:license.vatNumber||"",timestamp:new Date().toISOString(),total:total,vatAmount:vat});
-    parts.push(escpos.text(""),escpos.alignCenter(),escpos.qr(qrStr),escpos.text("ZATCA PHASE 2 - QR"));
+    parts.push(escpos.text(""),escpos.alignCenter(),escpos.qr(qrStr),escpos.text(isSignedQR(qrStr)?"ZATCA PHASE 2 - QR":"ZATCA QR"));
   }catch(e){}
 
   parts.push(
@@ -16301,7 +16455,7 @@ function ThermalPrinterSettings(){
       let qrImg="";
       try{
         const qrStr=generatePhase1QR({sellerName:lic.businessName||"",vatNumber:lic.vatNumber||"",timestamp:new Date().toISOString(),total:order.total,vatAmount:order.vat});
-        qrImg=await makeQRDataURL(qrStr,240);
+        qrImg=await makeQRDataURL(qrStr);
       }catch(_){}
       const html=buildReceiptHTML(order,lic,null,fmt,qrImg);
       const method=await silentPrintHTML(html,{paperWidth:fmt.paperWidth||"80mm"});
@@ -16906,6 +17060,9 @@ function QZTraySettings(){
   const [status,setStatus]=useState("checking"); // checking|connected|disconnected
   const [printers,setPrinters]=useState([]);
   const [billPrinter,setBillPrinter]=useState(()=>localStorage.getItem("restopos_qz_bill_printer")||"");
+  const [engine,setEngine]=useState(()=>localStorage.getItem(QZ_ENGINE_KEY)||"raw");
+  const [dots,setDots]=useState(()=>localStorage.getItem(QZ_DOTS_KEY)||"auto");
+  const [drawerKick,setDrawerKick]=useState(()=>localStorage.getItem(QZ_DRAWER_KEY)==="1");
   const [kitchenPrinter,setKitchenPrinter]=useState(()=>localStorage.getItem("restopos_qz_kitchen_printer")||"");
   const [log,setLog]=useState([]);
   const [testing,setTesting]=useState(false);
@@ -16996,6 +17153,26 @@ body{font-family:'Courier New',monospace;font-size:${fontSize}px;width:${paperWi
 </body></html>`;
       await printWithQZ(html, billPrinter, paperWidth);
       addLog("✅ Test print sent successfully!","success");
+    }catch(e){
+      addLog("❌ Print failed: "+e.message,"error");
+    }
+    setTesting(false);
+  }
+
+  // A 60-item bill: the case that used to shrink. Every line must be as wide and
+  // as sharp as the first.
+  async function testLongBill(){
+    if(!billPrinter){addLog("Select a bill printer first","error");return;}
+    setTesting(true);
+    addLog("Sending a 60-item test bill to: "+billPrinter);
+    try{
+      const fmt=LS.get("restopos_invoice_format")||{};
+      const items=Array.from({length:60},(_,i)=>({name:`Test item ${i+1}`,nameAr:`صنف تجريبي ${i+1}`,qty:1+i%3,price:5+i}));
+      const total=items.reduce((n,i)=>n+i.qty*i.price,0);
+      const order={id:"TEST-LONG",voucher:"TEST-LONG",date:TODAY,time:new Date().toLocaleTimeString("en-SA"),type:"Takeaway",billType:"normal",payMethod:"Cash",items,total,vat:vatFromInclusive(total),discount:0,given:total,change:0};
+      const qr=generatePhase1QR({sellerName:license.businessName||"",vatNumber:license.vatNumber||"",timestamp:new Date().toISOString(),total,vatAmount:order.vat});
+      await printWithQZ(buildReceiptHTML(order,license,null,fmt,await makeQRDataURL(qr)),billPrinter,fmt.paperWidth||"80mm");
+      addLog("✅ Long test bill sent. Check that the last item is as wide and sharp as the first.","success");
     }catch(e){
       addLog("❌ Print failed: "+e.message,"error");
     }
@@ -17114,7 +17291,6 @@ body{font-family:'Courier New',monospace;font-size:${fontSize}px;width:${paperWi
             </div>
           ))}
         </Card>
-      )}
 
       {/* Printer Selection */}
       {status==="connected"&&(
@@ -17167,6 +17343,33 @@ body{font-family:'Courier New',monospace;font-size:${fontSize}px;width:${paperWi
             )}
           </Card>
         </div>
+      )}
+
+      {/* Print quality */}
+      {status==="connected"&&(
+        <Card>
+          <div style={{fontSize:13,fontWeight:700,marginBottom:4}}>✨ Print quality</div>
+          <div style={{fontSize:11,color:C.textMid,marginBottom:12}}>Bills are sent as exact printer dots, so long bills stay full-width and sharp. Change these only if a test print looks wrong.</div>
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12}}>
+            <label style={{fontSize:12,fontWeight:700}}>Print method
+              <select value={engine} onChange={e=>{setEngine(e.target.value);localStorage.setItem(QZ_ENGINE_KEY,e.target.value);}} style={{width:"100%",marginTop:4,padding:"9px 12px",border:`1.5px solid ${C.border}`,borderRadius:8,fontSize:13,fontFamily:"inherit",background:"#fff"}}>
+                <option value="raw">Exact dots (recommended)</option>
+                <option value="driver">Windows driver — if the printer prints strange symbols</option>
+              </select>
+            </label>
+            <label style={{fontSize:12,fontWeight:700}}>80mm printer width
+              <select value={dots} onChange={e=>{setDots(e.target.value);localStorage.setItem(QZ_DOTS_KEY,e.target.value);}} style={{width:"100%",marginTop:4,padding:"9px 12px",border:`1.5px solid ${C.border}`,borderRadius:8,fontSize:13,fontFamily:"inherit",background:"#fff"}}>
+                <option value="auto">Standard (576 dots)</option>
+                <option value="512">512 dots — if the right side is cut off</option>
+              </select>
+            </label>
+          </div>
+          <label style={{display:"flex",alignItems:"center",gap:8,marginTop:12,fontSize:12,fontWeight:700,cursor:"pointer"}}>
+            <input type="checkbox" checked={drawerKick} onChange={e=>{setDrawerKick(e.target.checked);localStorage.setItem(QZ_DRAWER_KEY,e.target.checked?"1":"0");}}/>
+            Open the cash drawer after a cash bill
+          </label>
+          <Btn onClick={testLongBill} disabled={testing||!billPrinter} size="sm" style={{marginTop:12}}>🧾 Print a 60-item test bill</Btn>
+        </Card>
       )}
 
       {/* Invoice Format Preview */}
@@ -17840,66 +18043,20 @@ async function disconnectQZ() {
   } catch (e) {}
 }
 
-// Print via QZ Tray — takes HTML string, prints on selected printer
-// ── Arabic-safe printing ────────────────────────────────────────────────
-// QZ Tray's built-in HTML renderer does NOT reliably shape or bidi-reorder
-// Arabic on some machines — letters print isolated and in reversed order. To
-// guarantee correct Arabic we render the receipt in the BROWSER (which shapes
-// Arabic properly), snapshot it to a PNG, and send that image to QZ. English-
-// only receipts keep using the faster, proven direct-HTML path.
-function _hasArabicText(s){ return /[؀-ۿݐ-ݿﭐ-﷿ﹰ-﻿]/.test(String(s||"")); }
-async function _inlineImgSrc(img){
-  try{
-    if(!img || !img.src || img.src.indexOf("data:")===0) return;
-    const resp = await fetch(img.src, { mode:"cors" });
-    const blob = await resp.blob();
-    img.src = await new Promise(r=>{ const fr=new FileReader(); fr.onload=()=>r(fr.result); fr.readAsDataURL(blob); });
-  }catch(_e){ /* leave as-is; if it taints the canvas we fall back to HTML */ }
-}
-// Render a full receipt HTML document to a PNG data URL using the browser's own
-// (correctly shaping) layout engine, via an off-screen iframe + SVG foreignObject.
-async function renderReceiptToPNG(html, hintWidthPx){
-  const iframe = document.createElement("iframe");
-  iframe.setAttribute("aria-hidden","true");
-  iframe.style.cssText = "position:fixed;left:-99999px;top:0;border:0;background:#fff;width:"+Math.max(hintWidthPx||576,420)+"px;height:10px;";
-  document.body.appendChild(iframe);
-  try{
-    const doc = iframe.contentWindow.document;
-    doc.open(); doc.write(html); doc.close();
-    await new Promise(res=>{ if(doc.readyState==="complete") res(); else iframe.addEventListener("load",res,{once:true}); });
-    try{ await doc.fonts.ready; }catch(_e){}
-    await Promise.all(Array.from(doc.images||[]).map(_inlineImgSrc));
-    await new Promise(r=>setTimeout(r,20));
-    const w = Math.max(1, Math.ceil(doc.body.scrollWidth || doc.body.getBoundingClientRect().width || hintWidthPx || 576));
-    const h = Math.max(1, Math.ceil(doc.body.scrollHeight || 0));
-    const css = Array.from(doc.querySelectorAll("style")).map(s=>s.textContent).join("\n");
-    const bodyXML = new XMLSerializer().serializeToString(doc.body);
-    const svg =
-      '<svg xmlns="http://www.w3.org/2000/svg" width="'+w+'" height="'+h+'">'+
-      '<foreignObject x="0" y="0" width="'+w+'" height="'+h+'">'+
-      '<div xmlns="http://www.w3.org/1999/xhtml"><style><![CDATA['+css+']]></style>'+bodyXML+'</div>'+
-      '</foreignObject></svg>';
-    const svgUrl = "data:image/svg+xml;charset=utf-8,"+encodeURIComponent(svg);
-    const im = new Image();
-    await new Promise((res,rej)=>{ im.onload=res; im.onerror=()=>rej(new Error("svg render failed")); im.src=svgUrl; });
-    // The image is downscaled by QZ to the ~576-dot 80mm head regardless, so
-    // oversampling past ~2x only inflates the PNG encode + websocket transfer
-    // (the main source of slow printing) with no gain in printed sharpness.
-    // Was 3; drop to 2 for a much faster encode. Use 1 for maximum speed.
-    const scale = 2; // render near head resolution — fast encode, same print quality
-    const canvas = document.createElement("canvas");
-    canvas.width = w*scale; canvas.height = h*scale;
-    const ctx = canvas.getContext("2d");
-    ctx.fillStyle = "#fff"; ctx.fillRect(0,0,canvas.width,canvas.height);
-    ctx.scale(scale,scale);
-    ctx.drawImage(im,0,0,w,h);
-    return { dataUrl: canvas.toDataURL("image/png"), width: w, height: h };
-  } finally {
-    iframe.remove();
-  }
-}
+// Merchant settings for receipt printers (Settings → QZ Tray).
+//   engine  "raw" (default) sends exact dots straight to the printer;
+//           "driver" goes through the Windows driver, for the rare receipt
+//           printer that does not understand ESC/POS
+//   dots    width of an 80mm printer's head: "auto" (576) or a number
+//   drawer  open the cash drawer after a cash bill
+const QZ_ENGINE_KEY="restopos_qz_engine",QZ_DOTS_KEY="restopos_qz_dots",QZ_DRAWER_KEY="restopos_qz_drawer";
 
-async function printWithQZ(htmlContent, printerName, paperWidth = "80mm", opts = {}) {
+// Print via QZ Tray — takes HTML string, prints on selected printer.
+//
+// Receipts are drawn at the printer's own resolution and sent as ESC/POS dots,
+// so a long bill is exactly as wide and as sharp as a short one. The Windows
+// driver used to shrink tall receipts to fit its page length.
+async function printWithQZ(htmlContent, printerName, paperWidth = "80mm", { drawer = false } = {}) {
   // Load QZ if not loaded
   if (!window.qz) {
     const loaded = await loadQZ();
@@ -17913,37 +18070,33 @@ async function printWithQZ(htmlContent, printerName, paperWidth = "80mm", opts =
   const targetPrinter = printerName || _qzBillPrinter;
   if (!targetPrinter) throw new Error("No printer selected in QZ Tray settings");
   const mmWidth = parseFloat(paperWidth) || 80;
+  const receiptPaper = mmWidth <= 112;
+  const useDriver = !receiptPaper || needsDriver(targetPrinter) || localStorage.getItem(QZ_ENGINE_KEY) === "driver";
+  const dots = mmWidth >= 70 ? localStorage.getItem(QZ_DOTS_KEY) : null;
 
-  // Arabic → render in the browser and print the image, so glyphs stay joined
-  // and in the right order regardless of QZ Tray's HTML engine. Any failure
-  // falls through to the original HTML path below (no worse than before).
-  if (_hasArabicText(htmlContent)) {
+  // Only drawing is inside the try: once bytes have gone to the printer, a
+  // failure must not print the bill a second time another way.
+  let job = null;
+  if (receiptPaper) {
     try {
-      const png = await renderReceiptToPNG(htmlContent, opts.pixelWidth || 576);
-      const config = opts.pixelWidth
-        ? qz.configs.create(targetPrinter, { colorType:"grayscale", margins:0, units:"px", size:{ width:png.width, height:null }, scaleContent:false, rasterize:false, jobWaitForEnd:false })
-        : qz.configs.create(targetPrinter, { colorType:"grayscale", margins:0, units:"mm", size:{ width:mmWidth, height:null }, scaleContent:true, rasterize:false, jobWaitForEnd:false });
-      await qz.print(config, [{ type:"pixel", format:"image", flavor:"base64", data: png.dataUrl.split(",")[1] }]);
-      return true;
+      job = useDriver
+        ? { slices: await receiptToSlices(htmlContent, { paperWidth, dots }) }
+        : { raw: await receiptToEscPos(htmlContent, { paperWidth, dots, drawer: drawer && localStorage.getItem(QZ_DRAWER_KEY) === "1" }) };
     } catch (e) {
-      console.warn("[QZ] Arabic image render failed, falling back to HTML:", e && e.message);
+      console.warn("[QZ] receipt drawing failed, using QZ's own HTML renderer:", e && e.message);
     }
   }
-
-  // pixelWidth mode: render the HTML at an exact dot width (e.g. 576px for an 80mm
-  // head) and DON'T scale — the content maps 1:1 to the printer so nothing is
-  // clipped on the right. Used for reports/wide tables. Falls back to mm sizing.
-  if (opts.pixelWidth) {
-    const config = qz.configs.create(targetPrinter, {
-      colorType: "grayscale",
-      margins: 0,
-      units: "px",
-      size: { width: opts.pixelWidth, height: null },
-      scaleContent: false,
-      rasterize: true,
-      jobWaitForEnd: false,
-    });
-    await qz.print(config, [{ type: "pixel", format: "html", flavor: "plain", data: htmlContent }]);
+  if (job?.raw) {
+    await qz.print(qz.configs.create(targetPrinter, { jobName: "RestoPOS" }), [{ type: "raw", format: "command", flavor: "base64", data: job.raw }]);
+    return true;
+  }
+  if (job?.slices) {
+    const printable = mmWidth >= 70 ? mmWidth - 8 : mmWidth - 10;
+    for (const slice of job.slices) {
+      await qz.print(
+        qz.configs.create(targetPrinter, { jobName: "RestoPOS", colorType: "blackwhite", interpolation: "nearest-neighbor", margins: 0, units: "mm", size: { width: printable, height: (slice.rows / slice.dots) * printable }, scaleContent: true, rasterize: false }),
+        [{ type: "pixel", format: "image", flavor: "base64", data: slice.base64 }]);
+    }
     return true;
   }
 
@@ -17956,13 +18109,7 @@ async function printWithQZ(htmlContent, printerName, paperWidth = "80mm", opts =
     rasterize: false,        // Use HTML rendering directly — keeps ZATCA QR crisp/scannable
     jobWaitForEnd: false,    // Don't block waiting for the spooler — no dialog
   });
-  const data = [{
-    type: "pixel",
-    format: "html",
-    flavor: "plain",
-    data: htmlContent,
-  }];
-  await qz.print(config, data);
+  await qz.print(config, [{ type: "pixel", format: "html", flavor: "plain", data: htmlContent }]);
   return true;
 }
 
@@ -18090,7 +18237,7 @@ function PendingReportBadge({compact}){
       const q=fatooraQueue.getQueue();
       // "pending report" = anything signed but not yet confirmed reported
       // (status "pending" plus "failed" retries that are still being retried).
-      setN(q.filter(x=>x.status!=="reported").length);
+      setN(q.filter(isUnsent).length);
     }
     refresh();
     const id=setInterval(refresh,15000);
@@ -18140,18 +18287,19 @@ function PanelClock({lang="en"}){
 }
 
 function ZatcaStatusChip({viewport}){
-  const [state,setState]=useState({phase2:false,pending:0,failed:0,urgent:0});
+  const [state,setState]=useState({phase2:false,pending:0,failed:0,urgent:0,rejected:0});
 
   useEffect(()=>{
     function refresh(){
       const phase2=isPhase2Active();
-      if(!phase2){ setState({phase2:false,pending:0,failed:0,urgent:0}); return; }
+      if(!phase2){ setState({phase2:false,pending:0,failed:0,urgent:0,rejected:0}); return; }
       const q=fatooraQueue.getQueue();
       setState({
         phase2:true,
         pending:q.filter(x=>x.status==="pending").length,
         failed:q.filter(x=>x.status==="failed").length,
         urgent:fatooraQueue.getUrgent().length,
+        rejected:fatooraQueue.getRejected().length,
       });
     }
     refresh();
@@ -18170,6 +18318,9 @@ function ZatcaStatusChip({viewport}){
   }else if(state.urgent>0){
     look={label:`ZATCA ! ${state.urgent}`,fg:"#fecaca",bg:"rgba(217,64,64,0.32)",bd:"rgba(217,64,64,0.6)",
       title:`${state.urgent} invoice(s) approaching the 24-hour reporting deadline. Open the ZATCA screen.`};
+  }else if(state.rejected>0){
+    look={label:`ZATCA \u2715 ${state.rejected}`,fg:"#fecaca",bg:"rgba(217,64,64,0.32)",bd:"rgba(217,64,64,0.6)",
+      title:`ZATCA rejected ${state.rejected} invoice(s). Resending will not help; contact RestoPOS support.`};
   }else if(state.failed>0){
     look={label:`ZATCA \u26a0 ${state.failed}`,fg:"#fed7aa",bg:"rgba(224,123,0,0.3)",bd:"rgba(224,123,0,0.55)",
       title:`${state.failed} invoice(s) failed to report. They are signed and valid; reporting will be retried.`};
@@ -18189,6 +18340,31 @@ function ZatcaStatusChip({viewport}){
       display:viewport?.w<640?"none":"inline"}}>
       {look.label}
     </span>
+  );
+}
+
+// Stays on every screen until the one-time ZATCA setup is finished. It reminds;
+// it never blocks billing.
+function ZatcaSetupReminder({lang,canSetUp,onOpen}){
+  const read=()=>LS.get("restopos_zatca_phase2_status")||{};
+  const [status,setStatus]=useState(read);
+  const [checked,setChecked]=useState(()=>!!read().setupStep);
+  useEffect(()=>{
+    const refresh=()=>{setStatus(read());setChecked(true);};
+    window.addEventListener(ZATCA_STATUS_EVENT,refresh);
+    const late=setTimeout(refresh,15000); // offline: remind anyway from what is stored
+    return()=>{window.removeEventListener(ZATCA_STATUS_EVENT,refresh);clearTimeout(late);};
+  },[]);
+  const text=checked?setupReminder(status,lang):null;
+  if(!text)return null;
+  return(
+    <div role="status" data-zatca-reminder="1" style={{flexShrink:0,display:"flex",alignItems:"center",gap:10,padding:"4px 14px",lineHeight:1.35,textAlign:"start",background:"#FFF4D6",borderBottom:"2px solid #F0A500",color:"#6B4600",fontSize:12.5,fontWeight:700}}>
+      <span aria-hidden="true">⚠️</span>
+      <span style={{flex:1,minWidth:0}}>{text}</span>
+      {canSetUp
+        ? <button onClick={onOpen} style={{flexShrink:0,padding:"5px 14px",borderRadius:7,border:"none",background:"#8A5A00",color:"#fff",fontFamily:"inherit",fontSize:12,fontWeight:800,cursor:"pointer"}}>{lang==="ar"?"إكمال الإعداد":"Finish setup"}</button>
+        : <span style={{flexShrink:0,opacity:0.8}}>{lang==="ar"?"أبلغ المدير":"Tell the owner"}</span>}
+    </div>
   );
 }
 
@@ -18405,6 +18581,7 @@ export default function App(){
   // ═══════════════════════════════════════════════════════════════════
   // OFFLINE ZATCA AUTO-SYNC — auto-reports queued invoices when back online
   // ═══════════════════════════════════════════════════════════════════
+  const [finTab,setFinTab]=useState(null); // Financials tab to open on arrival
   const [autoSyncStatus,setAutoSyncStatus]=useState(null); // null | {state:"syncing"|"done"|"error",success,failed,total,at}
   useEffect(()=>{
     let cancelled=false;
@@ -18413,12 +18590,13 @@ export default function App(){
       // Only run if we have a license (i.e. app is activated)
       const lic=LS.get("restopos_license_v2");
       if(!lic?.licenseKey)return;
+      await syncPhase2Status();
       // A Phase 1 merchant has no certificate, so every submission would fail
       // against a device ZATCA has never seen. Nothing to flush.
       if(!isPhase2Active())return;
 
       // Find all invoices still pending ZATCA reporting
-      const queue=fatooraQueue.getQueue().filter(q=>q.status==="pending"||q.status==="failed");
+      const queue=fatooraQueue.getQueue().filter(isUnsent);
       if(queue.length===0)return;
 
       // Confirm we're actually online. navigator.onLine can be unreliable,
@@ -18445,11 +18623,7 @@ export default function App(){
         // Skip if already reported/cleared
         if(inv.zatca_reported){fatooraQueue.markSent(q.invoice_number);success++;continue;}
         try{
-          if(inv.is_b2b){
-            await clearanceB2BInvoice(inv);
-          } else {
-            await reportToFatoora(inv);
-          }
+          await submitToZatca(inv);
           success++;
           console.log(`[AutoSync] ✅ ${inv.is_b2b?"Cleared":"Reported"} ${q.invoice_number}`);
         }catch(e){
@@ -19861,6 +20035,8 @@ export default function App(){
           {!superMode&&<button onClick={()=>setCurrentUser(null)} style={{fontSize:9,background:"rgba(217,64,64,0.25)",color:"#ffaaaa",border:"1px solid rgba(217,64,64,0.35)",padding:"3px 7px",borderRadius:4,cursor:"pointer",fontFamily:"inherit",fontWeight:700,whiteSpace:"nowrap"}}>⎋</button>}
         </div>
       </div>
+      {!TRIAL&&!isIntegrationBiz&&license?.licenseKey&&<ZatcaSetupReminder lang={lang}
+        canSetUp={currentUser?.role==="Admin"||currentUser?.role==="Manager"} onOpen={()=>{setFinTab("zatcasetup");setScreen("financials");}}/>}
       {/* ☰ SUPERMARKET SIDEBAR — every module, grouped as a heading with its branches */}
       {superMode&&sidebarOpen&&(
         <div onClick={()=>setSidebarOpen(false)} style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.5)",zIndex:9000,display:"flex",animation:"sbFade 0.15s ease"}}>
@@ -19971,7 +20147,7 @@ export default function App(){
         {screen==="appOrders"&&isIntegrationBiz&&<AppIntegration loadStatus={loadIntegrationStatus} subscribeOrders={subscribeAppOrders} loadReport={loadIntegrationReport} deviceBranch={appDeviceBranch} lockBranch={currentUser?.role!=="Admin"?appDeviceBranch:null} onSetDeviceBranch={currentUser?.role==="Admin"?setAppDeviceBranch:null}/>}
         {screen==="transactions"&&<Transactions sales={allSales} setSales={setSales} license={license} lang={lang} autoSyncStatus={autoSyncStatus} archiveIndex={archiveIndex} fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} cloudError={cloudError}/>}
         {/* P&L moved to Financials tab */}
-        {screen==="financials"&&<FinancialReports sales={allSales} items={items} license={license} lang={lang} archiveIndex={archiveIndex} fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} cloudError={cloudError}/>}
+        {screen==="financials"&&<FinancialReports openTab={finTab} onTabOpened={()=>setFinTab(null)} sales={allSales} items={items} license={license} lang={lang} archiveIndex={archiveIndex} fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} cloudError={cloudError}/>}
         {/* Invoices moved into Settings → Invoices tab */}
         {/* Expenses moved to Financials tab */}
         {screen==="customers"&&<Customers sales={allSales} lang={lang} archiveIndex={archiveIndex} fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} cloudError={cloudError}/>}
