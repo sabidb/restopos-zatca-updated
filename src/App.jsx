@@ -2460,15 +2460,24 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.22.2";
-const APP_VERSION_FULL="RestoPOS v29.22.2 · ZATCA Phase 2";
+const APP_VERSION="v29.22.3";
+const APP_VERSION_FULL="RestoPOS v29.22.3 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
-    version:"v29.22.2",
+    version:"v29.22.3",
     date:"31 Dec 2026",
     badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "🧾 Fixed: a purchase (supplier) invoice entered in the first few seconds after opening the till could vanish right after you saved it. The background purchase-sync that runs at startup was overwriting it with a slightly older snapshot. It now always keeps the newest copy, so invoices you enter — including morning delivery bills — save and stay.",
+    ],
+  },
+  {
+    version:"v29.22.2",
+    date:"31 Dec 2026",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "⚡ Major running-cost fix: on tills with a large product list, the catalogue-backup safety check could get stuck and re-download your whole product list from the cloud every 90 seconds, around the clock — even overnight — which was the main driver of high cloud usage. The backup is now confirmed as soon as it finishes successfully, so it stops repeating. Your products stay fully protected in the cloud; this only stops the needless repeated downloads.",
@@ -18906,8 +18915,15 @@ export default function App(){
     },9800);
     setTimeout(async()=>{
       try{
-        const localDocs=loadPurchaseInvoices(), localPOs=loadPurchaseOrders();
         const [cloudDocs,cloudPOs]=await Promise.all([purchaseDocsCloud.loadAll(),purchaseOrdersCloud.loadAll()]);
+        // Read local AFTER the cloud load, never before. The cloud load takes a
+        // few seconds, and a purchase saved during that window is written to
+        // localStorage but would be absent from a snapshot taken earlier — so
+        // merging against a pre-await snapshot and writing it back would ERASE a
+        // just-saved supplier invoice (financial data loss). This fires in the
+        // first seconds after the till opens, exactly when morning delivery
+        // invoices are entered. Re-reading here closes that race.
+        const localDocs=loadPurchaseInvoices(), localPOs=loadPurchaseOrders();
         setPurchaseInvoicesLocal(mergeById(cloudDocs,localDocs));
         setPurchaseOrdersLocal(mergeById(cloudPOs,localPOs));
         const haveDoc=new Set(cloudDocs.map(d=>d&&d.id));
