@@ -11,7 +11,7 @@ import { debouncedSync } from "../lib/sync.js";
 import { Card, Btn, Badge, Modal, DataTable } from "../components/ui.jsx";
 import { bizFeature } from "../config/businessTypes.js";
 import { computePurchaseInvoice, validatePurchaseInvoice, detectDuplicatePurchase, signedAmounts, normDocType, inputVatEligibility } from "../lib/purchases.js";
-import { loadPurchaseInvoices, savePurchaseInvoice, deletePurchaseInvoice, unsyncedPurchaseCount } from "../lib/purchaseStore.js";
+import { loadPurchaseInvoices, savePurchaseInvoice, savePurchaseInvoiceToCloud, deletePurchaseInvoice, unsyncedPurchaseCount } from "../lib/purchaseStore.js";
 import { purchaseRegister, supplierBalances, purchaseExceptions } from "../lib/purchaseReports.js";
 import { getSyncStatus, SYNC_FIELD_BUDGET_BYTES } from "../lib/sync.js";
 import { catalogueSubEnabled, setCatalogueSubEnabled } from "../lib/catalogueFlag.js";
@@ -139,7 +139,7 @@ export function InventoryManagement({items,setItems,lang="en",initialTab="overvi
   // supplier + invoice number) and a NEAR duplicate (same supplier + total +
   // date) hold the save behind an explicit "save anyway" so the same supplier
   // invoice can't be entered twice by accident (which would double-count input VAT).
-  function submitPurchase(){
+  async function submitPurchase(){
     // When a grand total is entered it drives the VAT (inclusive/exclusive per
     // the "Amount includes VAT" tick), so line items are dropped — the stored
     // document is a clean amount-only record, and reports recompute it exactly
@@ -164,7 +164,19 @@ export function InventoryManagement({items,setItems,lang="en",initialTab="overvi
       setPurchases(loadPurchaseInvoices());
       setShowPurchaseModal(false); setDupWarn(null);
     }catch(e){
-      alert("Purchase was NOT saved locally. Keep this entry open, free storage if needed, then retry. "+(e?.message||String(e)));
+      // The local-first save failed — almost always because THIS till's browser
+      // storage (~5 MB) is full. The invoice is a financial record and must not
+      // be lost, so save it straight to the client's cloud account instead. It
+      // will reappear in this list automatically once the device's storage is
+      // freed (the next startup hydrate pulls it back).
+      try{
+        await savePurchaseInvoiceToCloud(saveDraft);
+        setPurchases(loadPurchaseInvoices());
+        setShowPurchaseModal(false); setDupWarn(null);
+        alert(_t("Saved to your account. This till is low on storage, so the invoice may not show in this list here until storage is freed — but it is safely recorded in your account."));
+      }catch(e2){
+        alert(_t("Purchase was NOT saved. This till is out of storage and the cloud could not be reached. Check the internet connection and retry.")+" "+(e2?.message||String(e2)));
+      }
     }
   }
   function removePurchase(id){ if(confirm(_t("Delete this purchase invoice")+"?")) setPurchases(deletePurchaseInvoice(id)); }

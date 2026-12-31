@@ -126,6 +126,45 @@ export function savePurchaseInvoice(inv) {
   return stored;
 }
 
+/**
+ * Save a purchase invoice straight to the cloud (the client's account). Used as a
+ * fallback when the normal local-first save failed because THIS device's browser
+ * storage is full (~5 MB per site, regardless of free disk). A supplier invoice
+ * is a financial / input-VAT record and must not be lost just because one till
+ * ran out of local cache — Firestore has no such limit. The record is pulled
+ * back into this device's local list automatically on the next hydrate, once
+ * storage has been freed. Returns the stored invoice; throws if there is no cloud
+ * account configured or the cloud write fails (a true "not saved anywhere").
+ */
+export async function savePurchaseInvoiceToCloud(inv) {
+  if (!_cloud || typeof _cloud.persist !== "function") {
+    throw new Error("No cloud account is configured to save this invoice to.");
+  }
+  const computed = computePurchaseInvoice(inv);
+  const now = new Date().toISOString();
+  const stored = {
+    ...computed,
+    id: inv.id || newInvoiceId(),
+    createdAt: inv.createdAt || now,
+    updatedAt: now,
+    syncStatus: "synced",   // written directly to the cloud account
+    syncError: null,
+  };
+  const ok = await Promise.resolve(_cloud.persist(stored, [stored]));
+  if (ok === false) throw new Error("Cloud save failed");
+  // Best-effort local copy so it shows in the list immediately IF there is now
+  // room. Never fatal — if the device is still full, the record is safe in the
+  // cloud and will appear locally after the next hydrate once space is freed.
+  try {
+    const list = _read();
+    if (!list.some((x) => x && x.id === stored.id)) {
+      _writeLocal([stored, ...list]);
+      _emitPurchaseChange("create");
+    }
+  } catch (_) { /* still full — the record is safe in the cloud regardless */ }
+  return stored;
+}
+
 // Records whose input VAT / supplier bill has not been confirmed saved to the
 // cloud — the ones at risk of loss if this device is cleared.
 export function pendingSyncIds(list = _read()) {

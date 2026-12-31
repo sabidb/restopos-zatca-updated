@@ -2,7 +2,7 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import {
-  initPurchaseStore, loadPurchaseInvoices, savePurchaseInvoice,
+  initPurchaseStore, loadPurchaseInvoices, savePurchaseInvoice, savePurchaseInvoiceToCloud,
   deletePurchaseInvoice, PURCHASE_LOCAL_KEY, getPurchaseRevision, setPurchaseInvoicesLocal,
 } from "./purchaseStore.js";
 
@@ -114,4 +114,29 @@ test("local storage failure aborts purchase save before cloud write",()=>{
   initPurchaseStore({storage:failing,cloud:{persist:()=>{cloudWrites++;}}});
   assert.throws(()=>savePurchaseInvoice({supplierName:"A",totalAmount:115}),/quota exceeded/);
   assert.equal(cloudWrites,0,"cloud write is not started when local save fails");
+});
+
+test("savePurchaseInvoiceToCloud saves to the account when the device storage is full",async()=>{
+  const failing={getItem:()=>null,setItem:()=>{throw new Error("quota exceeded");},removeItem:()=>{}};
+  let cloudSaved=null;
+  initPurchaseStore({storage:failing,cloud:{persist:(rec)=>{cloudSaved=rec;return true;}}});
+  const r=await savePurchaseInvoiceToCloud({supplierName:"A",totalAmount:115});
+  assert.ok(r&&r.id,"returns the stored invoice");
+  assert.ok(cloudSaved&&cloudSaved.id===r.id,"the invoice was written to the cloud account");
+  assert.equal(cloudSaved.syncStatus,"synced");
+});
+
+test("savePurchaseInvoiceToCloud keeps a local copy when storage has room",async()=>{
+  // storage works here, so the fallback should also cache locally for instant display
+  let cloudSaved=null;
+  initPurchaseStore({storage:memStorage(),cloud:{persist:(rec)=>{cloudSaved=rec;return true;}}});
+  const r=await savePurchaseInvoiceToCloud({supplierName:"B",totalAmount:230});
+  assert.ok(cloudSaved&&cloudSaved.id===r.id);
+  assert.ok(loadPurchaseInvoices().some(x=>x.id===r.id),"also kept locally when there is room");
+});
+
+test("savePurchaseInvoiceToCloud throws when the cloud write fails (true not-saved)",async()=>{
+  const failing={getItem:()=>null,setItem:()=>{throw new Error("quota exceeded");},removeItem:()=>{}};
+  initPurchaseStore({storage:failing,cloud:{persist:()=>false}});
+  await assert.rejects(()=>savePurchaseInvoiceToCloud({supplierName:"A",totalAmount:115}));
 });

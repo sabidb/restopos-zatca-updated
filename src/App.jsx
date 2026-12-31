@@ -2505,15 +2505,24 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.23.0";
-const APP_VERSION_FULL="RestoPOS v29.23.0 · ZATCA Phase 2";
+const APP_VERSION="v29.23.1";
+const APP_VERSION_FULL="RestoPOS v29.23.1 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
-    version:"v29.23.0",
+    version:"v29.23.1",
     date:"31 Dec 2026",
     badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "🧾 Purchase invoices are never lost, even on a till that has run low on local storage. If this device can't cache the invoice, it is saved straight to your account in the cloud instead — you'll see a note confirming it's safely recorded — and it reappears in the on-screen list automatically once storage is freed. (Local storage on a till is capped by the browser at a few MB regardless of the computer's free disk space.)",
+    ],
+  },
+  {
+    version:"v29.23.0",
+    date:"31 Dec 2026",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "🔄 Support can now roll out updates to your till remotely. When a new version is published, your till can be told to fetch it and refresh on its own — it waits until you're not in the middle of a sale, so nothing is interrupted and no cart is lost. This means important fixes reach your devices without anyone having to reopen the app by hand.",
