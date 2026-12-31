@@ -2369,15 +2369,24 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.21.3";
-const APP_VERSION_FULL="RestoPOS v29.21.3 · ZATCA Phase 2";
+const APP_VERSION="v29.21.4";
+const APP_VERSION_FULL="RestoPOS v29.21.4 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
+    version:"v29.21.4",
+    date:"31 Dec 2026",
+    badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "⚡ Major running-cost fix: on tills with a large product list, the app's catalogue-backup safety check could get stuck and re-download your whole product list from the cloud every 90 seconds, around the clock — even overnight — which was the main driver of high cloud usage. The backup is now confirmed as soon as it finishes successfully, so it stops repeating. Your products are still fully protected in the cloud; this only stops the needless repeated downloads.",
+    ],
+  },
+  {
     version:"v29.21.3",
     date:"28 Dec 2026",
-    badge:"Latest",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "⚡ Bigger running-cost saving: the till had a second place that re-downloaded your whole product list — on every startup and every time you pressed Sync — even when nothing had changed. It now checks the count first and only downloads when products were actually added, the same way the startup check already does. Your products load and back up exactly as before; this just stops the repeated full downloads that were driving up cloud usage.",
@@ -19450,18 +19459,28 @@ export default function App(){
       if(cloudCount==null){ if(local.length>0) markCatalogueBackupPending(LS,{count:local.length}); return {ok:false,reason:"load-failed"}; }
       const d=catalogueBackupDecision({localCount:local.length,cloudCount,pending,online});
       if(d.action==="already-safe"){ try{ setCatalogueSubEnabled(true); }catch(_){}; clearCatalogueBackupPending(LS); return {ok:true,reason:"already-safe",cloud:cloudCount,local:local.length}; }
-      // d.action==="backup": push every product, then VERIFY by re-reading the count.
+      // d.action==="backup": push every MISSING product to the cloud. A clean
+      // backfill IS the verification: backfillCatalogue throws if any write fails
+      // (AUD-03), so reaching the next line means every local product is now in the
+      // cloud subcollection — present as a live doc, or deliberately left as a
+      // tombstone another till created (which we must not resurrect).
+      //
+      // The old check (cloud live-count >= local.length) produced a PERMANENT
+      // false-negative whenever local still held a product that another till had
+      // deleted: the tombstone keeps the cloud live-count below local.length for
+      // good, so the "pending" marker never cleared and the 90-second retry timer
+      // re-ran this backup — a FULL catalogue read every time — around the clock.
+      // That loop, not business volume, was the dominant Firestore read cost.
+      // Clearing the marker on a successful backfill fixes it without weakening the
+      // AUD-03 guarantee: a real write failure still throws into the catch below and
+      // keeps the marker for a later retry.
       try{
         await backfillCatalogue(local);
         let after=null; try{ after=await getCatalogueCount(lk); }catch(_){ after=null; }
-        if(after!=null && after>=local.length){
-          try{ setCatalogueSubEnabled(true); }catch(_){}
-          clearCatalogueBackupPending(LS);
-          console.log(`[Catalogue] backup verified — ${after} products safe in the cloud.`);
-          return {ok:true,reason:"backed-up",cloud:after,local:local.length};
-        }
-        markCatalogueBackupPending(LS,{count:local.length}); // not verified — retry later
-        return {ok:false,reason:"unverified",cloud:after,local:local.length};
+        try{ setCatalogueSubEnabled(true); }catch(_){}
+        clearCatalogueBackupPending(LS);
+        console.log(`[Catalogue] backup complete — cloud holds ${after==null?"all":after} live products.`);
+        return {ok:true,reason:"backed-up",cloud:after,local:local.length};
       }catch(e){
         markCatalogueBackupPending(LS,{count:local.length});
         console.warn("[Catalogue] backup attempt failed, will retry:",e&&e.message);
