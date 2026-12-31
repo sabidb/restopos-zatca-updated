@@ -2460,15 +2460,24 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.22.1";
-const APP_VERSION_FULL="RestoPOS v29.22.1 · ZATCA Phase 2";
+const APP_VERSION="v29.22.2";
+const APP_VERSION_FULL="RestoPOS v29.22.2 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
+    version:"v29.22.2",
+    date:"31 Dec 2026",
+    badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "✅ Clearer ZATCA status messages: when the connection check or activation can't reach the ZATCA service, the app no longer wrongly blames your internet. It now tells you when the service itself isn't responding (usually temporary — try again shortly) versus when your device is actually offline. During activation it also confirms your OTP was NOT used if the pre-check couldn't run.",
+    ],
+  },
+  {
     version:"v29.22.1",
     date:"28 Dec 2026",
-    badge:"Latest",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "⚡ Lower running cost: the till no longer re-downloads your whole product list when nothing has changed — on startup or when you press Sync. Your products load and back up exactly as before.",
@@ -14404,7 +14413,12 @@ function ZATCASetup({license,sales=[]}){
         return;
       }
     }catch(e){
-      setMsg("⚠️ Could not reach the ZATCA service to run pre-checks: "+e.message);
+      // Pre-check fetch failed before the OTP was spent. A thrown fetch is not
+      // proof the device is offline — usually the service is down/unreachable.
+      const offline=typeof navigator!=="undefined"&&navigator.onLine===false;
+      setMsg(offline
+        ? "⚠️ Your device looks offline — your OTP has NOT been used. Check your internet connection and try again."
+        : "⚠️ The ZATCA service isn't responding right now, so pre-checks couldn't run — your OTP has NOT been used. This is usually a temporary server problem; wait a minute and try again. If it keeps failing, contact RestoPOS support.");
       setBusy(false);
       return;
     }

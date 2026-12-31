@@ -51,7 +51,15 @@ export default function ZatcaVerificationPanel({ licenseKey, serviceUrl, getAuth
         setState({ phase: "ready", data, refreshing: false });
       }
     } catch (e) {
-      setState({ phase: "error", reason: `Cannot reach the ZATCA service — ${e.message}. Check your internet connection.` });
+      // A fetch that throws (TypeError "Failed to fetch") does NOT mean the
+      // device is offline — most often the service is down or returned an error
+      // page with no CORS headers, which the browser surfaces the same way.
+      // Only blame the connection when the browser actually reports it offline.
+      const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+      const reason = offline
+        ? "Your device looks offline — check your internet connection, then press Re-check."
+        : "The ZATCA service isn't responding right now. This is usually a temporary problem on the service, not your device — wait a minute and press Re-check. If it keeps happening, contact RestoPOS support.";
+      setState({ phase: "error", reason });
     }
     setCheckedAt(new Date());
   }, [licenseKey, serviceUrl, getAuthHeaders]);
