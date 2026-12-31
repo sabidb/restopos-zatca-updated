@@ -310,6 +310,51 @@ async function registerDeviceUid(licenseKey, vatNumber) {
 }
 if (typeof window !== "undefined") { window.__restoposDebug.registerDeviceUid = registerDeviceUid; }
 
+// ── Remote force-update (admin "Force update" button) ───────────────────────
+// The admin panel bumps `forceReloadAt` on the client's pending_activations
+// doc. The live account-listener (useEffect further below) sees the new value
+// and reloads this till onto the latest deployed version — nobody needs to touch
+// the device. Two safeguards keep it safe on a live till handling money:
+//   • It reloads at most once per distinct timestamp. The handled value is kept
+//     in sessionStorage, which survives the reload but is immune to a full
+//     localStorage, so it can never get stuck in a reload loop.
+//   • It never reloads mid-sale. The POS reports whether a cart or the
+//     payment/receipt screen is open via __forceReloadState.busy, and the reload
+//     waits until the till is idle before firing.
+const __forceReloadState = { busy: false };
+let __forceReloadArmed = false;
+async function __performForceReload() {
+  try {
+    if ("serviceWorker" in navigator) {
+      const reg = await navigator.serviceWorker.getRegistration("/");
+      if (reg) {
+        navigator.serviceWorker.addEventListener("controllerchange", () => { try { window.location.reload(); } catch (_) {} }, { once: true });
+        try { await reg.update(); } catch (_) {}
+        if (reg.waiting) { try { reg.waiting.postMessage({ type: "SKIP_WAITING" }); } catch (_) {} }
+      }
+    }
+  } catch (_) {}
+  // Fallback: a cache-busted hard reload if no service-worker takeover fires.
+  setTimeout(() => {
+    try { const u = new URL(window.location.href); u.searchParams.set("_v", Date.now().toString()); window.location.replace(u.toString()); }
+    catch (_) { try { window.location.reload(); } catch (__) {} }
+  }, 4000);
+}
+function __scheduleForceReload() {
+  if (__forceReloadArmed) return;      // one reload per session, whatever happens
+  __forceReloadArmed = true;
+  const tick = () => { if (!__forceReloadState.busy) __performForceReload(); else setTimeout(tick, 5000); };
+  tick();
+}
+function __handleForceReloadFlag(forceReloadAt) {
+  if (!forceReloadAt) return;
+  let handled = null;
+  try { handled = sessionStorage.getItem("restopos_force_reload_handled"); } catch (_) {}
+  if (String(handled || "") === String(forceReloadAt)) return;   // already done this one
+  try { sessionStorage.setItem("restopos_force_reload_handled", String(forceReloadAt)); } catch (_) {}
+  __scheduleForceReload();
+}
+
 // ═══════════════════════════════════════════════════════════════════
 // ZATCA TLV ENGINE v2 — multi-byte length, chunked btoa
 // ═══════════════════════════════════════════════════════════════════
@@ -2460,15 +2505,24 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.22.3";
-const APP_VERSION_FULL="RestoPOS v29.22.3 · ZATCA Phase 2";
+const APP_VERSION="v29.23.0";
+const APP_VERSION_FULL="RestoPOS v29.23.0 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
-    version:"v29.22.3",
+    version:"v29.23.0",
     date:"31 Dec 2026",
     badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "🔄 Support can now roll out updates to your till remotely. When a new version is published, your till can be told to fetch it and refresh on its own — it waits until you're not in the middle of a sale, so nothing is interrupted and no cart is lost. This means important fixes reach your devices without anyone having to reopen the app by hand.",
+    ],
+  },
+  {
+    version:"v29.22.3",
+    date:"31 Dec 2026",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "🧾 Fixed: a purchase (supplier) invoice entered in the first few seconds after opening the till could vanish right after you saved it. The background purchase-sync that runs at startup was overwriting it with a slightly older snapshot. It now always keeps the newest copy, so invoices you enter — including morning delivery bills — save and stay.",
@@ -5970,6 +6024,10 @@ function POS({items,setItems,sales,setSales,tables,setTables,promos,license,lang
   const [orderType,setOrderType]=useState("takeaway");const [selectedTable,setSelectedTable]=useState(null);const [billType,setBillType]=useState("normal");
   const [showPayment,setShowPayment]=useState(false);const [showReceipt,setShowReceipt]=useState(false);const [lastOrder,setLastOrder]=useState(null);const [lastZatcaInvoice,setLastZatcaInvoice]=useState(null);
   const [showPrevBill,setShowPrevBill]=useState(false);
+  // Tell the remote force-update handler whether this till is mid-sale, so an
+  // admin-triggered reload waits for an open cart or the payment/receipt screen
+  // to clear before it fires — a forced reload never drops a live sale.
+  useEffect(()=>{ __forceReloadState.busy = (Array.isArray(bills)&&bills.some(b=>Array.isArray(b)&&b.length>0)) || showPayment || showReceipt; },[bills,showPayment,showReceipt]);
   const [prevIndex,setPrevIndex]=useState(0); // index into the prev-bill list (0 = newest)
   const [prevAllDays,setPrevAllDays]=useState(false); // false = today only, true = all days
   const [notif,setNotif]=useState(null);
@@ -19132,6 +19190,9 @@ export default function App(){
     const unsub=onSnapshot(doc(db,"pending_activations",key),(snap)=>{
       if(!snap.exists())return;
       const data=snap.data();
+      // Remote force-update: admin bumped forceReloadAt → pull latest & reload
+      // (loop-guarded, and deferred until this till is not mid-sale).
+      __handleForceReloadFlag(data.forceReloadAt);
       // Keep the device-local offline-unlock gate in sync with server state, so
       // a deactivated/unapproved account cannot be unlocked offline next time.
       const lc=LS.get("restopos_client_creds");
