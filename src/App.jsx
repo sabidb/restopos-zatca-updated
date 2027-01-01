@@ -834,11 +834,18 @@ function _timeoutSignal(ms){ return typeof AbortSignal!=="undefined"&&AbortSigna
 
 // One submission per invoice at a time: checkout, the background sync and the
 // manual button can all reach for the same one.
+// Live "submitting now" signal. _zatcaInFlight already dedupes in-flight
+// submissions by invoice number; its .size is the true count of invoices being
+// sent to ZATCA right this moment. Firing ZATCA_INFLIGHT_EVENT on every add and
+// resolve lets the supermarket toolbar status re-read that size without polling.
+const ZATCA_INFLIGHT_EVENT="zatca-inflight-change";
+function _emitZatcaInFlight(){ try{ window.dispatchEvent(new Event(ZATCA_INFLIGHT_EVENT)); }catch(_){} }
 const _zatcaInFlight=new Map();
 function submitToZatca(inv){
   const n=inv.invoice_number;
   if(!_zatcaInFlight.has(n)){
-    _zatcaInFlight.set(n,(inv.is_b2b?clearanceB2BInvoice(inv):reportToFatoora(inv)).finally(()=>_zatcaInFlight.delete(n)));
+    _zatcaInFlight.set(n,(inv.is_b2b?clearanceB2BInvoice(inv):reportToFatoora(inv)).finally(()=>{_zatcaInFlight.delete(n);_emitZatcaInFlight();}));
+    _emitZatcaInFlight();
   }
   return _zatcaInFlight.get(n);
 }
@@ -2505,15 +2512,24 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.23.1";
-const APP_VERSION_FULL="RestoPOS v29.23.1 · ZATCA Phase 2";
+const APP_VERSION="v29.24.0";
+const APP_VERSION_FULL="RestoPOS v29.24.0 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
+    version:"v29.24.0",
+    date:"01 Jan 2027",
+    badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "🧾 Supermarket tills now show live ZATCA reporting status right in the top bar, next to the zoom buttons: how many invoices are still Pending, how many are Submitting to ZATCA right now, and how many have been Submitted. At a glance you can see e-invoices are going through — without opening a report. If any invoice is near its 24-hour deadline or was rejected, a clear alert appears beside the counts. (This shows on supermarket tills only; restaurant mode is unchanged.)",
+    ],
+  },
+  {
     version:"v29.23.1",
     date:"31 Dec 2026",
-    badge:"Latest",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "🧾 Purchase invoices are never lost, even on a till that has run low on local storage. If this device can't cache the invoice, it is saved straight to your account in the cloud instead — you'll see a note confirming it's safely recorded — and it reappears in the on-screen list automatically once storage is freed. (Local storage on a till is capped by the browser at a few MB regardless of the computer's free disk space.)",
@@ -18428,6 +18444,83 @@ function ZatcaStatusChip({viewport}){
   );
 }
 
+// Supermarket top-toolbar reporting status (sits by the zoom control, in place
+// of the tiny ZatcaStatusChip). Small-text, full-label breakdown of live ZATCA
+// reporting health so the cashier/owner can see e-invoices going through at a
+// glance, without opening a report. Supermarket mode only — the call site gates
+// it; restaurant and other modes keep ZatcaStatusChip.
+//
+//   Pending    = issued, queued, not yet accepted and not rejected
+//                (getQueueStatus().pending — all dates, never filtered to today).
+//   Submitting = invoices being sent to ZATCA right now (_zatcaInFlight.size,
+//                the real in-flight count, 0 when idle).
+//   Submitted  = invoices accepted/reported by ZATCA (getQueueStatus().reported,
+//                all-time, matching the Financials "Reported" tile).
+// All three read one getQueueStatus() snapshot per render so they never disagree.
+// Numbers are THIS till's local queue, not a shop-wide aggregate.
+function SupermarketReportingStatus({lang="en"}){
+  const [s,setS]=useState({phase2:false,pending:0,submitting:0,reported:0,urgent:0,rejected:0});
+  useEffect(()=>{
+    function refresh(){
+      if(!isPhase2Active()){ setS(p=>(p.phase2?{phase2:false,pending:0,submitting:0,reported:0,urgent:0,rejected:0}:p)); return; }
+      const qs=zatcaUtils.getQueueStatus();
+      setS({phase2:true,pending:qs.pending,submitting:_zatcaInFlight.size,reported:qs.reported,urgent:qs.urgent,rejected:qs.rejected});
+    }
+    refresh();
+    const id=setInterval(refresh,15000);
+    window.addEventListener("restopos-invoice",refresh);
+    window.addEventListener(ZATCA_NOTIFY_EVENT,refresh);
+    window.addEventListener(ZATCA_INFLIGHT_EVENT,refresh);
+    return()=>{ clearInterval(id);
+      window.removeEventListener("restopos-invoice",refresh);
+      window.removeEventListener(ZATCA_NOTIFY_EVENT,refresh);
+      window.removeEventListener(ZATCA_INFLIGHT_EVENT,refresh); };
+  },[]);
+  const isAr=lang==="ar";
+  const T=(en,ar)=>isAr?ar:en;
+  if(!s.phase2){
+    return(
+      <span title={T("Phase 1 — invoices carry a QR code but are not reported to ZATCA. Activate Phase 2 in Settings.","المرحلة 1 — الفواتير تحمل رمز QR لكنها لا تُبلَّغ إلى زاتكا. فعّل المرحلة 2 من الإعدادات.")}
+        style={{fontSize:10,background:"rgba(148,163,184,0.22)",color:"#cbd5e1",padding:"3px 8px",
+          borderRadius:5,fontWeight:700,border:"1px solid rgba(148,163,184,0.35)",whiteSpace:"nowrap"}}>
+        {T("ZATCA P1","زاتكا: المرحلة 1")}
+      </span>
+    );
+  }
+  const item=(color,active,label,val,tooltip,border)=>(
+    <span title={tooltip} style={{display:"flex",alignItems:"center",gap:5,fontSize:10,fontWeight:700,
+      color:active?"rgba(255,255,255,0.9)":"rgba(255,255,255,0.55)",padding:"2px 9px",whiteSpace:"nowrap",
+      borderRight:border?"1px solid rgba(255,255,255,0.14)":"none"}}>
+      <span style={{width:7,height:7,borderRadius:"50%",flexShrink:0,background:active?color:"rgba(255,255,255,0.3)"}}/>
+      {label} <b style={{fontSize:12,fontWeight:900,fontVariantNumeric:"tabular-nums",color:active?color:"rgba(255,255,255,0.6)"}}>{val}</b>
+    </span>
+  );
+  const hasSignal=s.urgent>0||s.rejected>0;
+  return(
+    <span style={{display:"flex",alignItems:"center",background:"rgba(255,255,255,0.08)",
+      border:"1px solid rgba(255,255,255,0.14)",borderRadius:6,padding:"3px 2px",whiteSpace:"nowrap"}}>
+      {item("#ff8a8a",s.pending>0,T("Pending","معلّق"),s.pending,
+        T(`${s.pending} invoice(s) waiting to be reported to ZATCA.`,`${s.pending} فاتورة بانتظار الإبلاغ إلى زاتكا.`),true)}
+      {item("#8fc4ff",s.submitting>0,T("Submitting","قيد الإرسال"),s.submitting,
+        T(`${s.submitting} invoice(s) being sent to ZATCA right now.`,`${s.submitting} فاتورة قيد الإرسال إلى زاتكا الآن.`),true)}
+      {item("#7FFAB5",true,T("Submitted","مُبلَّغة"),s.reported,
+        T(`${s.reported} invoice(s) reported to and accepted by ZATCA (all time).`,`${s.reported} فاتورة تم إبلاغها وقبولها من زاتكا (الإجمالي).`),hasSignal)}
+      {s.urgent>0&&(
+        <span title={T(`${s.urgent} invoice(s) approaching the 24-hour reporting deadline.`,`${s.urgent} فاتورة تقترب من مهلة الإبلاغ خلال 24 ساعة.`)}
+          style={{display:"flex",alignItems:"center",gap:4,fontSize:10,fontWeight:800,color:"#ff8a8a",padding:"2px 8px",whiteSpace:"nowrap"}}>
+          🚨 <b style={{fontVariantNumeric:"tabular-nums"}}>{s.urgent}</b> {T("due","مستحقة")}
+        </span>
+      )}
+      {s.rejected>0&&(
+        <span title={T(`ZATCA rejected ${s.rejected} invoice(s). Resending will not help — they need a data fix; contact RestoPOS support.`,`رفضت زاتكا ${s.rejected} فاتورة. إعادة الإرسال لن تساعد — تحتاج إلى تصحيح البيانات؛ تواصل مع دعم RestoPOS.`)}
+          style={{display:"flex",alignItems:"center",gap:4,fontSize:10,fontWeight:800,color:"#fed7aa",padding:"2px 8px",whiteSpace:"nowrap"}}>
+          ⚠ <b style={{fontVariantNumeric:"tabular-nums"}}>{s.rejected}</b> {T("rejected","مرفوضة")}
+        </span>
+      )}
+    </span>
+  );
+}
+
 // Stays on every screen until the one-time ZATCA setup is finished. It reminds;
 // it never blocks billing.
 function ZatcaSetupReminder({lang,canSetUp,onOpen}){
@@ -20122,7 +20215,9 @@ export default function App(){
           {isOnline&&<span style={{fontSize:8,background:"rgba(46,204,113,0.25)",color:"#7FFAB5",padding:"2px 6px",borderRadius:4,fontWeight:800,border:"1px solid rgba(46,204,113,0.5)",whiteSpace:"nowrap"}}>● LIVE</span>}
 
           <ToolbarClock lang={lang}/>
-          <ZatcaStatusChip viewport={viewport}/>
+          {superMode
+            ? <SupermarketReportingStatus lang={lang}/>
+            : <ZatcaStatusChip viewport={viewport}/>}
           <div style={{display:"flex",alignItems:"center",gap:2,background:"rgba(255,255,255,0.1)",borderRadius:5,padding:"2px 4px",border:"1px solid rgba(255,255,255,0.15)"}}>
             <div style={{display:"flex",alignItems:"center",gap:4}}>
               <button onClick={()=>handleScaleChange(uiScale-5)} style={{background:"rgba(255,255,255,0.1)",border:"none",color:"#fff",width:16,height:16,borderRadius:3,cursor:"pointer",fontSize:10,display:"flex",alignItems:"center",justifyContent:"center",fontFamily:"inherit"}}>−</button>
