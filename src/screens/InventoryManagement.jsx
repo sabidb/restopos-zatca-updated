@@ -20,9 +20,14 @@ import { postReceiptToStock } from "../lib/costing.js";
 import { loadPurchaseOrders, savePurchaseOrder, deletePurchaseOrder } from "../lib/poStore.js";
 import { findByBarcode } from "../lib/barcode.js";
 
-export function InventoryManagement({items,setItems,lang="en",initialTab="overview"}){
+export function InventoryManagement({items,setItems,lang="en",initialTab="overview",license={},onPreviewReport,onSendReport,onLoadReportHistory}){
   const _t=s=>t(s,lang);
   const [tab,setTab]=useState(initialTab);
+  // Signed daily report (email) — state for the "Email signed report" card.
+  const [rptEmail,setRptEmail]=useState(()=>String(license?.reportRecipient||license?.email||"").trim());
+  const [rptBusy,setRptBusy]=useState("");      // "" | "preview" | "send"
+  const [rptMsg,setRptMsg]=useState(null);      // { ok:bool, text:string }
+  const [rptHistory,setRptHistory]=useState(null); // null=unloaded, []=loaded
   const [search,setSearch]=useState("");
   const [lowThreshold,setLowThreshold]=useState(()=>parseInt(localStorage.getItem("restopos_low_stock_threshold")||"10"));
   const [movements,setMovements]=useState(()=>LS.get("restopos_stock_movements")||[]);
@@ -49,6 +54,57 @@ export function InventoryManagement({items,setItems,lang="en",initialTab="overvi
   const [repFrom,setRepFrom]=useState(""); // purchase-report date filter (empty = all time)
   const [repTo,setRepTo]=useState("");
   const [syncTick,setSyncTick]=useState(0); // bump to re-read live sync status
+
+  // ── Signed daily report actions (backend generates + signs + emails) ────────
+  // The effective period is the report date-range filter above; empty = today.
+  function reportPeriod(){
+    const today=new Date().toISOString().slice(0,10);
+    const from=repFrom||repTo||today;
+    const to=repTo||repFrom||today;
+    return from<=to?{from,to}:{from:to,to:from};
+  }
+  async function handlePreviewReport(){
+    if(rptBusy)return;
+    setRptBusy("preview");setRptMsg(null);
+    try{
+      const {from,to}=reportPeriod();
+      await onPreviewReport({from,to,recipient:rptEmail});
+      setRptMsg({ok:true,text:_t("Signed PDF generated and downloaded.")});
+    }catch(e){ setRptMsg({ok:false,text:reportErr(e)}); }
+    finally{ setRptBusy(""); }
+  }
+  async function handleSendReport(resend=false){
+    if(rptBusy)return;
+    const email=String(rptEmail||"").trim();
+    if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)){ setRptMsg({ok:false,text:_t("Enter a valid recipient email first.")}); return; }
+    if(!resend&&!confirm(_t("Email the signed daily report to")+" "+email+"?"))return;
+    setRptBusy("send");setRptMsg(null);
+    try{
+      const {from,to}=reportPeriod();
+      const r=await onSendReport({from,to,recipient:email,resend});
+      setRptMsg({ok:true,text:_t("Report sent to")+" "+email+" ("+(r&&r.reportId||"")+")."});
+      if(rptHistory)loadReportHistory();
+    }catch(e){
+      const msg=reportErr(e);
+      // already_sent → offer resend
+      if(/already (been )?sent/i.test(msg)||e?.reason==="already_sent"){
+        if(confirm(_t("A report for this day was already sent. Send it again?"))){ return handleSendReport(true); }
+        setRptMsg({ok:false,text:msg});
+      }else{ setRptMsg({ok:false,text:msg}); }
+    }
+    finally{ setRptBusy(""); }
+  }
+  async function loadReportHistory(){
+    try{ const runs=await onLoadReportHistory(); setRptHistory(runs||[]); }
+    catch(e){ setRptHistory([]); setRptMsg({ok:false,text:reportErr(e)}); }
+  }
+  function reportErr(e){
+    const c=e&&e.code;
+    if(c==="functions/unauthenticated")return _t("Please sign in again to send reports.");
+    if(c==="functions/permission-denied")return _t("You are not authorised for this licence.");
+    if(e&&/not configured/i.test(e.message||""))return _t("Email sending isn't set up on the server yet — you can still Download the signed PDF.");
+    return (e&&e.message)||_t("Something went wrong generating the report.");
+  }
 
   // ── Purchase orders + goods receipt + 3-way match ──────────────────────────
   const blankPOLine=()=>({name:"",qty:"",unitCost:"",receivedQty:""});
@@ -597,6 +653,32 @@ export function InventoryManagement({items,setItems,lang="en",initialTab="overvi
           </div>
         );
         return(<div style={{display:"flex",flexDirection:"column",gap:14}}>
+          <Card>
+            <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",marginBottom:6}}>
+              <div style={{fontSize:13,fontWeight:800}}>📧 {_t("Email signed daily report")}</div>
+              <span style={{fontSize:11,color:C.textLight}}>{_t("Full report incl. every purchase — digitally signed by Restopos")}</span>
+            </div>
+            <div style={{fontSize:11.5,color:C.textMid,marginBottom:10}}>
+              {_t("Generates the signed PDF for the period selected below (leave the dates empty for today) and emails it from")} <b>Restopos.noreply@gmail.com</b>. {_t("Every file Restopos sends is digitally signed.")}
+            </div>
+            <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
+              <span style={{fontSize:11,color:C.textMid}}>{_t("Recipient")}</span>
+              <input type="email" value={rptEmail} onChange={e=>setRptEmail(e.target.value)} placeholder="owner@example.com" style={{...inSty,minWidth:230}}/>
+              <Btn size="sm" variant="ghost" disabled={!!rptBusy} onClick={handlePreviewReport}>{rptBusy==="preview"?_t("Generating…"):"⬇ "+_t("Download signed PDF")}</Btn>
+              <Btn size="sm" disabled={!!rptBusy} onClick={()=>handleSendReport(false)}>{rptBusy==="send"?_t("Sending…"):"📧 "+_t("Send report")}</Btn>
+              <Btn size="sm" variant="ghost" onClick={()=>{ if(rptHistory)setRptHistory(null); else loadReportHistory(); }}>{rptHistory?_t("Hide history"):_t("Delivery history")}</Btn>
+            </div>
+            {rptMsg&&<div style={{marginTop:10,fontSize:12,padding:"8px 12px",borderRadius:8,color:rptMsg.ok?C.success:C.danger,background:rptMsg.ok?C.successLight:C.dangerLight}}>{(rptMsg.ok?"✅ ":"⚠️ ")+rptMsg.text}</div>}
+            {Array.isArray(rptHistory)&&<div style={{marginTop:12}}>
+              {rptHistory.length===0
+                ? <div style={{fontSize:12,color:C.textMid}}>{_t("No reports sent yet.")}</div>
+                : <DataTable headers={[_t("Business date"),_t("Report ID"),_t("Recipient"),_t("Status"),_t("Attempts"),_t("Sent at")]} rows={rptHistory.map(r=>[
+                    r.businessDate||"—", r.reportId||"—", r.recipient||"—",
+                    r.status==="sent"?<Badge color={C.success} bg={C.successLight}>{_t("Sent")}</Badge>:r.status==="failed"?<Badge color={C.danger} bg={C.dangerLight}>{_t("Failed")}</Badge>:<Badge color={C.textMid} bg={C.border}>{r.status||"—"}</Badge>,
+                    r.attemptCount||0, r.sentAt?new Date(r.sentAt).toLocaleString():"—"
+                  ])}/>}
+            </div>}
+          </Card>
           <Card>
             <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
               <div style={{fontSize:13,fontWeight:800}}>📈 {_t("Purchase Register")}</div>

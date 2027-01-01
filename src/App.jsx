@@ -46,6 +46,7 @@ import { initPurchaseCloud, setPurchaseCloudLicense, purchaseDocsCloud, purchase
 import { purchaseDocsToVatTx } from "./lib/vatBridge.js";
 import { signedAmounts as _purSignedAmounts, isInputVatRecoverable as _isInputVatRecoverable } from "./lib/purchases.js";
 import { buildDailyReport, datesWithActivity, dailyReportHTML, buildPeriodReport, periodReportHTML, uniqueSalesById, isCountableSale } from "./lib/dailyReport.js";
+import { buildReportSnapshot } from "./lib/dailyReportSnapshot.js";
 import { sha256HexSync } from "./lib/sha256.js";
 import { getLang, setLangStore, t, dir } from "./i18n/index.js";
 import { BUSINESS_TYPES, DEFAULT_BUSINESS_TYPE, getBusinessType, bizProfile, bizFeature, manualBillingEnabled, isSupermarket } from "./config/businessTypes.js";
@@ -170,6 +171,96 @@ const currentLicenseKey = () => {
   try { return (JSON.parse(localStorage.getItem("restopos_license_v2") || "{}").licenseKey || "").trim().toUpperCase(); }
   catch (e) { return ""; }
 };
+
+// ── Signed daily report (backend generates PDF, PAdES-signs it, emails it) ──
+// The till only gathers the data and POSTs a snapshot; the private signing key
+// and the Gmail credentials live on the backend, never in the browser.
+const previewDailyReportFn = (data) => callBackend("reports/daily/preview", data);
+const sendDailyReportFn = (data) => callBackend("reports/daily/send", data);
+const reportHistoryFn = (data) => callBackend("reports/daily/history", data, { retryOnNetworkError: true });
+
+// Collect every non-draft sale whose date is in [from,to] across the live list,
+// the archived list and the monthly buckets — deduped by id. Same sources the
+// day-close reprint uses, so a report for an old day still sees every order.
+function gatherSalesForReportRange(from, to) {
+  const out = []; const seen = new Set();
+  const push = (arr) => {
+    for (const s of (arr || [])) {
+      if (!s || s.isDraft) continue;
+      const d = String(s.date || "").slice(0, 10);
+      if (d < from || d > to) continue;
+      if (s.id != null && seen.has(s.id)) continue;
+      if (s.id != null) seen.add(s.id);
+      out.push(s);
+    }
+  };
+  try { push(LS.get("restopos_sales")); } catch (e) { /* ignore */ }
+  try { push(LS.get("restopos_archived_sales")); } catch (e) { /* ignore */ }
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith("restopos_sales_") && k !== "restopos_sales") {
+        const ym = k.replace("restopos_sales_", "");
+        if (ym >= from.slice(0, 7) && ym <= to.slice(0, 7)) {
+          try { push(JSON.parse(localStorage.getItem(k) || "[]")); } catch (e) { /* ignore */ }
+        }
+      }
+    }
+  } catch (e) { /* ignore */ }
+  return out;
+}
+
+// Build the { licenseKey, recipient, snapshot } request body from local data,
+// reusing the canonical snapshot builder so PDF figures match the screens.
+function buildDailyReportRequest({ from, to, recipient }) {
+  const license = LS.get("restopos_license_v2") || {};
+  const licenseKey = currentLicenseKey();
+  if (!licenseKey) throw new Error("No licence found — please sign in again.");
+  const sales = gatherSalesForReportRange(from, to);
+  const purchaseDocs = loadPurchaseInvoices() || [];
+  const expenses = LS.get("restopos_expenses") || [];
+  const snapshot = buildReportSnapshot(
+    { sales, purchaseDocs, expenses, license },
+    { from, to, appVersion: APP_VERSION, timezone: license.timezone, currency: license.currency }
+  );
+  return { licenseKey, recipient: recipient || "", snapshot };
+}
+
+function _b64ToBlob(b64, type = "application/pdf") {
+  const bin = atob(b64);
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return new Blob([arr], { type });
+}
+
+// Generate + sign the PDF on the backend and download it locally (no email).
+async function previewSignedDailyReport({ from, to, recipient }) {
+  const body = buildDailyReportRequest({ from, to, recipient });
+  const { data } = await previewDailyReportFn(body);
+  if (data && data.pdfBase64) {
+    const url = URL.createObjectURL(_b64ToBlob(data.pdfBase64));
+    const a = document.createElement("a");
+    a.href = url; a.download = data.filename || "restopos-daily-report.pdf";
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 15000);
+  }
+  return data;
+}
+
+// Generate + sign + email the PDF (idempotent on the server).
+async function sendSignedDailyReport({ from, to, recipient, resend }) {
+  const body = buildDailyReportRequest({ from, to, recipient });
+  body.resend = !!resend;
+  const { data } = await sendDailyReportFn(body);
+  return data;
+}
+
+async function loadDailyReportHistory() {
+  const licenseKey = currentLicenseKey();
+  if (!licenseKey) return [];
+  const { data } = await reportHistoryFn({ licenseKey });
+  return (data && data.runs) || [];
+}
 // Hand the trial mirror this app's Firestore handles — one Firebase app, one
 // auth session. Must come after db exists, not next to the TRIAL flag above.
 if (TRIAL) initTrialMirror({ db, doc, collection, setDoc, writeBatch });
@@ -2512,15 +2603,26 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.24.0";
-const APP_VERSION_FULL="RestoPOS v29.24.0 · ZATCA Phase 2";
+const APP_VERSION="v29.25.0";
+const APP_VERSION_FULL="RestoPOS v29.25.0 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
-    version:"v29.24.0",
+    version:"v29.25.0",
     date:"01 Jan 2027",
     badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "📧 New signed daily report by email. In Purchases → Purchase Reports there's now an 'Email signed daily report' panel: pick a day (or leave blank for today), enter a recipient, and Restopos generates a clean PDF of the day's business — sales, payments, VAT, returns, expenses and a full purchase list showing every supplier bill with its invoice number and amounts — then emails it from Restopos.noreply@gmail.com.",
+      "🔏 Every report PDF is digitally signed by Restopos. Each page carries a Restopos seal with a unique Report ID, a verification code (fingerprint) and a QR, and the file itself is cryptographically signed so any tampering is detectable.",
+      "⬇ Download or send. Use 'Download signed PDF' to save a copy, or 'Send report' to email it. A delivery history shows what was sent, to whom, and whether it succeeded — with a safe resend if you need to send a day's report again.",
+    ],
+  },
+  {
+    version:"v29.24.0",
+    date:"01 Jan 2027",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "🧾 Supermarket tills now show live ZATCA reporting status right in the top bar, next to the zoom buttons: how many invoices are still Pending, how many are Submitting to ZATCA right now, and how many have been Submitted. At a glance you can see e-invoices are going through — without opening a report. If any invoice is near its 24-hour deadline or was rejected, a clear alert appears beside the counts. (This shows on supermarket tills only; restaurant mode is unchanged.)",
@@ -20355,10 +20457,10 @@ export default function App(){
           archiveIndex={archiveIndex} fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} cloudError={cloudError}/>}
         {screen==="advanced"&&<AdvancedFeatures sales={allSales} items={items} setItems={setItems} license={license} company={company} invoiceFormat={invoiceFormat} setInvoiceFormat={setInvoiceFormat} users={users} setUsers={setUsers} lang={lang}/>}
         {screen==="inventory"&&(canUse(license,"inventory")
-          ?<InventoryManagement items={items} setItems={setItems} lang={lang}/>
+          ?<InventoryManagement items={items} setItems={setItems} lang={lang} license={license} onPreviewReport={previewSignedDailyReport} onSendReport={sendSignedDailyReport} onLoadReportHistory={loadDailyReportHistory}/>
           :<UpgradeWall feature="Inventory Management" requiredPlanName={SUBSCRIPTION_PLANS[reqPlanFor("inventory")]?.name||"Professional"} planColor={SUBSCRIPTION_PLANS[reqPlanFor("inventory")]?.color} note="Inventory tracking, stock alerts and supplier management come with the Professional plan. Upgrade anytime from Help → Support — it switches on instantly." onUpgrade={()=>setScreen("help")}/>)}
         {screen==="purchases"&&(canUse(license,"inventory")
-          ?<InventoryManagement items={items} setItems={setItems} lang={lang} initialTab="purchases"/>
+          ?<InventoryManagement items={items} setItems={setItems} lang={lang} initialTab="purchases" license={license} onPreviewReport={previewSignedDailyReport} onSendReport={sendSignedDailyReport} onLoadReportHistory={loadDailyReportHistory}/>
           :<UpgradeWall feature="Purchases" requiredPlanName={SUBSCRIPTION_PLANS[reqPlanFor("inventory")]?.name||"Professional"} planColor={SUBSCRIPTION_PLANS[reqPlanFor("inventory")]?.color} note="Purchase invoices, suppliers and goods receipt come with the Professional plan. Upgrade anytime from Help → Support — it switches on instantly." onUpgrade={()=>setScreen("help")}/>)}
         {screen==="vat"&&<ZATCAVatEngine lang={lang} allSales={allSales} fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} license={license}/>}
         {/* Backup moved into Settings → Backup tab; Users moved into Advanced → Users tab */}
