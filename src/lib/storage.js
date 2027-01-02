@@ -92,14 +92,87 @@ async function readLarge(k){const d=await openDB();return new Promise((resolve,r
 async function writeLarge(k,v){const d=await openDB();return new Promise((resolve,reject)=>{const tx=d.transaction(STORE,"readwrite");tx.objectStore(STORE).put({key:k,value:v,updatedAt:Date.now()});tx.oncomplete=()=>resolve(true);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);});}
 async function deleteLarge(k){const d=await openDB();return new Promise((resolve,reject)=>{const tx=d.transaction(STORE,"readwrite");tx.objectStore(STORE).delete(k);tx.oncomplete=()=>resolve(true);tx.onerror=()=>reject(tx.error);});}
 export async function hydrateLargeStorage(){
+ await hydrateInvoices();
  const key=keyFor("restopos_items");
  try{const saved=await readLarge(key);if(saved!==null){memory.set(key,saved);try{localStorage.removeItem("restopos_items");localStorage.setItem("restopos_items__idb","1");}catch{}return {source:"indexeddb",count:saved.length||0};}}catch(e){console.warn("[Storage] IndexedDB read failed:",e?.message||e);}
  let legacy=null;try{const raw=localStorage.getItem("restopos_items");legacy=raw?JSON.parse(raw):null;}catch{}
  if(Array.isArray(legacy)){memory.set(key,legacy);try{await writeLarge(key,legacy);localStorage.removeItem("restopos_items");localStorage.setItem("restopos_items__idb","1");return {source:"migrated",count:legacy.length};}catch(e){console.warn("[Storage] Catalogue migration remains on localStorage:",e?.message||e);return {source:"localStorage",count:legacy.length,warning:true};}}
  memory.set(key,[]);return {source:"empty",count:0};
 }
+
+// ── ZATCA invoice history ──────────────────────────────────────────
+// Up to 5,000 invoices at 1.5–3.5 KB each do not fit in localStorage (~5 MB for
+// the WHOLE app). A busy till filled it, and then every other write failed:
+// activation status, purchases, sales history. The history lives in IndexedDB
+// with an in-memory copy, so reads stay synchronous.
+export const INVOICES_KEY="zatca_invoices_v2";
+export const INVOICE_LIMIT=5000;
+const numberOf=(i)=>i&&i.invoice_number;
+// Union by invoice number; `next` wins, except that a stale copy can never turn
+// an accepted invoice back into an unreported one. Nothing is dropped but the
+// oldest beyond the limit.
+export function mergeInvoices(prev,next){
+ const out=new Map();
+ for(const i of (Array.isArray(next)?next:[]))if(numberOf(i))out.set(i.invoice_number,i);
+ for(const i of (Array.isArray(prev)?prev:[])){
+  if(!numberOf(i))continue;
+  const n=out.get(i.invoice_number);
+  if(!n||(i.zatca_reported&&!n.zatca_reported))out.set(i.invoice_number,i);
+ }
+ return [...out.values()].sort((a,b)=>(Date.parse(b.timestamp)||0)-(Date.parse(a.timestamp)||0)).slice(0,INVOICE_LIMIT);
+}
+// Read-merge-write in ONE transaction: a second open window cannot erase
+// invoices this one saved.
+async function writeInvoices(key,list){
+ const d=await openDB();
+ return new Promise((resolve,reject)=>{
+  const tx=d.transaction(STORE,"readwrite"),st=tx.objectStore(STORE),r=st.get(key);
+  let merged=list;
+  r.onsuccess=()=>{merged=mergeInvoices(r.result?.value,list);st.put({key,value:merged,updatedAt:Date.now()});};
+  tx.oncomplete=()=>resolve(merged);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);
+ });
+}
+function legacyInvoices(){try{const v=JSON.parse(localStorage.getItem(INVOICES_KEY)||"[]");return Array.isArray(v)?v:[];}catch{return [];}}
+// A trial's workspace is copied, reset and promoted by moving localStorage keys,
+// and 14 days of invoices fit there, so trials keep the old place.
+const invoicesInIdb=()=>!workspace().startsWith("TRIAL-");
+async function hydrateInvoices(){
+ if(!invoicesInIdb())return;
+ const key=keyFor(INVOICES_KEY),legacy=legacyInvoices();
+ try{
+  const merged=await writeInvoices(key,legacy);
+  memory.set(key,merged);
+  // Only removed once IndexedDB has confirmed it holds every one of them.
+  localStorage.removeItem(INVOICES_KEY);
+ }catch(e){console.warn("[Storage] Invoice history stays in localStorage:",e?.message||e);}
+}
+function setInvoices(list){
+ if(!invoicesInIdb())return safeSet(INVOICES_KEY,list);
+ const key=keyFor(INVOICES_KEY);
+ memory.set(key,list);
+ writeInvoices(key,list)
+  // Disk may hold more than we knew (signed in after start-up, or a second window).
+  .then(merged=>{if(memory.get(key)===list)memory.set(key,merged);})
+  .catch(e=>{console.error("[Storage] Invoice history write failed:",e?.message||e);safeSet(INVOICES_KEY,list);});
+ return true;
+}
+// Small switches the till must not forget mid-session just because the disk
+// write failed. Deliberately NOT used for sales: those must report a failure.
+const STICKY=new Set(["restopos_zatca_phase2_status","restopos_catalogue_subcollection","restopos_catalogue_cursor"]);
+const sticky=new Map();
+
 export const LS={
- get:(k)=>{if(k==="restopos_items"){const key=keyFor(k);if(memory.has(key))return memory.get(key);}try{return JSON.parse(localStorage.getItem(k));}catch{return null;}},
- set:(k,v)=>{if(k==="restopos_items"){const key=keyFor(k);memory.set(key,v);writeLarge(key,v).then(()=>{try{localStorage.removeItem(k);localStorage.setItem(k+"__idb","1");}catch{}}).catch(e=>{console.error("[Storage] Catalogue IndexedDB write failed:",e?.message||e);try{localStorage.setItem(k,JSON.stringify(v));}catch(err){console.error("[Storage] No durable catalogue write succeeded:",err?.message||err);}});return true;}return safeSet(k,v);},
- del:(k)=>{try{localStorage.removeItem(k);localStorage.removeItem(k+"__idb");}catch{}if(k==="restopos_items"){const key=keyFor(k);memory.delete(key);deleteLarge(key).catch(e=>console.warn("[Storage] Catalogue delete failed:",e?.message||e));}}
+ get:(k)=>{
+  if(k==="restopos_items"||k===INVOICES_KEY){const key=keyFor(k);if(memory.has(key))return memory.get(key);}
+  if(sticky.has(k))return sticky.get(k);
+  try{return JSON.parse(localStorage.getItem(k));}catch{return null;}
+ },
+ set:(k,v)=>{
+  if(k===INVOICES_KEY)return setInvoices(v);
+  if(k==="restopos_items"){const key=keyFor(k);memory.set(key,v);writeLarge(key,v).then(()=>{try{localStorage.removeItem(k);localStorage.setItem(k+"__idb","1");}catch{}}).catch(e=>{console.error("[Storage] Catalogue IndexedDB write failed:",e?.message||e);try{localStorage.setItem(k,JSON.stringify(v));}catch(err){console.error("[Storage] No durable catalogue write succeeded:",err?.message||err);}});return true;}
+  const ok=safeSet(k,v);
+  if(STICKY.has(k)){if(ok)sticky.delete(k);else sticky.set(k,v);}
+  return ok;
+ },
+ del:(k)=>{sticky.delete(k);try{localStorage.removeItem(k);localStorage.removeItem(k+"__idb");}catch{}if(k==="restopos_items"){const key=keyFor(k);memory.delete(key);deleteLarge(key).catch(e=>console.warn("[Storage] Catalogue delete failed:",e?.message||e));}}
 };

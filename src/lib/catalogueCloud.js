@@ -80,9 +80,9 @@ async function directWrite(type, itemId, item) {
   try {
     const ref = fb.doc(fb.db, "client_data", _lk, CATALOGUE_COLL, String(itemId));
     if (type === "delete") {
-      await fb.setDoc(ref, { isDeleted: true, deletedAt: new Date().toISOString() }, { merge: true });
+      await fb.setDoc(ref, { isDeleted: true, deletedAt: new Date().toISOString(), ...stamp() }, { merge: true });
     } else {
-      await fb.setDoc(ref, { ...item, isDeleted: false, updatedAt: (item && item.updatedAt) || new Date().toISOString() });
+      await fb.setDoc(ref, { ...item, isDeleted: false, updatedAt: (item && item.updatedAt) || new Date().toISOString(), ...stamp() });
     }
     return true;
   } catch (e) {
@@ -90,6 +90,19 @@ async function directWrite(type, itemId, item) {
     return false;
   }
 }
+
+// Every cloud write carries the SERVER's time, so other tills can ask for "what
+// changed since I last looked" without reading the whole catalogue and without
+// trusting any till's clock.
+export const SYNC_STAMP = "_syncedAt";
+function stamp() {
+  return fb && typeof fb.serverTimestamp === "function" ? { [SYNC_STAMP]: fb.serverTimestamp() } : {};
+}
+function unstamp(item) {
+  const { [SYNC_STAMP]: _drop, ...rest } = item;
+  return rest;
+}
+
 export function setCatalogueLicense(key) { _lk = key || null; }
 function ready() { return !!(fb && _lk); }
 function operationId(license, itemId) { return String(license) + "::" + String(itemId); }
@@ -127,9 +140,9 @@ async function flushOperation(opId) {
           // Keep a tombstone instead of permanently deleting the cloud record.
           // This preserves a recovery trail and prevents an accidental delete
           // from erasing the only cloud copy of a product.
-          await fb.setDoc(ref, { isDeleted: true, deletedAt: op.queuedAt }, { merge: true });
+          await fb.setDoc(ref, { isDeleted: true, deletedAt: op.queuedAt, ...stamp() }, { merge: true });
         } else {
-          await fb.setDoc(ref, { ...op.item, isDeleted: false, updatedAt: op.item.updatedAt || new Date().toISOString() });
+          await fb.setDoc(ref, { ...op.item, isDeleted: false, updatedAt: op.item.updatedAt || new Date().toISOString(), ...stamp() });
         }
         const latest = await _outbox.get(opId);
         if (!latest || latest.revision === op.revision) {
@@ -198,7 +211,7 @@ export async function loadAllItems() {
     const out = [];
     snap.forEach(d => {
       const item = d.data();
-      if (item && item.isDeleted !== true) out.push(item);
+      if (item && item.isDeleted !== true) out.push(unstamp(item));
     });
     return out;
   } catch (e) {
@@ -289,6 +302,131 @@ export async function purgeOldTombstones(license = _lk, maxAgeDays = 90) {
   return { purged };
 }
 
+// ── LIVE PRODUCT SYNC BETWEEN TILLS ─────────────────────────────────────────
+/**
+ * Fold other tills' changes into this till's product list. The cloud wins,
+ * except for a product this till has itself edited and not yet uploaded
+ * (`pendingIds`): that edit is on its way up and will be the newer one.
+ * Returns the SAME array when nothing changed.
+ */
+export function applyCloudChanges(items, changes, pendingIds = new Set()) {
+  const list = Array.isArray(items) ? items : [];
+  const byId = new Map();
+  for (const c of changes || []) {
+    const id = String(c?.id ?? "");
+    if (id && !pendingIds.has(id)) byId.set(id, c);
+  }
+  if (!byId.size) return list;
+  let changed = false;
+  const out = [];
+  for (const it of list) {
+    const c = byId.get(String(it?.id));
+    if (!c) { out.push(it); continue; }
+    byId.delete(String(it.id));
+    if (c.isDeleted === true) { changed = true; continue; }
+    if (sameProduct(it, c)) { out.push(it); continue; }
+    out.push(c); changed = true;
+  }
+  for (const c of byId.values()) if (c.isDeleted !== true) { out.push(c); changed = true; }
+  return changed ? out : list;
+}
+
+/**
+ * Products for a till whose cloud copy holds MORE than it does. A till that is
+ * empty or has lost most of its list takes the cloud's. Otherwise only the
+ * missing products are added: replacing the whole list silently put back old
+ * prices for any edit that had not reached the cloud.
+ */
+export function mergeMissingFromCloud(local, cloud) {
+  const mine = Array.isArray(local) ? local : [];
+  const theirs = Array.isArray(cloud) ? cloud : [];
+  if (mine.length * 2 < theirs.length) return theirs;
+  const have = new Set(mine.map(i => String(i?.id)));
+  return [...mine, ...theirs.filter(i => !have.has(String(i?.id)))];
+}
+
+// Bookkeeping fields differ between copies of an identical product.
+const META = new Set(["isDeleted", "updatedAt", "deletedAt", SYNC_STAMP]);
+function canon(v) {
+  if (Array.isArray(v)) return v.map(canon);
+  if (v && typeof v === "object") return Object.fromEntries(Object.keys(v).sort().filter(k => v[k] !== undefined).map(k => [k, canon(v[k])]));
+  return v;
+}
+export function sameProduct(a, b) {
+  const clean = o => JSON.stringify(canon(Object.fromEntries(Object.entries(o || {}).filter(([k]) => !META.has(k)))));
+  return clean(a) === clean(b);
+}
+
+/** Products that differ between this till and the cloud, price changes first. */
+export function compareCatalogues(local, cloud) {
+  const theirs = new Map((cloud || []).map(i => [String(i?.id), i]));
+  const different = [];
+  const onlyLocal = [];
+  for (const it of local || []) {
+    const c = theirs.get(String(it?.id));
+    if (!c) { onlyLocal.push(it); continue; }
+    theirs.delete(String(it.id));
+    if (!sameProduct(it, c)) different.push({ local: it, cloud: c, price: Number(it.price) !== Number(c.price) });
+  }
+  different.sort((a, b) => Number(b.price) - Number(a.price));
+  return { different, onlyLocal, onlyCloud: [...theirs.values()] };
+}
+
+/**
+ * Listen for product changes made by other tills. Reads only documents changed
+ * after `cursor` ({s,n}, a server time), so an idle shop costs nothing.
+ * onChanges(changes, cursor, pendingIds). Returns an unsubscribe function, or
+ * null when live updates are unavailable.
+ */
+export function watchCatalogueChanges(license, cursor, { onChanges, onError } = {}) {
+  if (!fb || !fb.db || !license || typeof fb.onSnapshot !== "function" || typeof fb.Timestamp !== "function") return null;
+  // Look back two minutes: near-simultaneous writes can land slightly out of
+  // order, and re-reading a few products is cheaper than missing a price.
+  const since = new fb.Timestamp(Math.max(0, (cursor?.s || 0) - 120), 0);
+  const q = fb.query(fb.collection(fb.db, "client_data", license, CATALOGUE_COLL), fb.where(SYNC_STAMP, ">", since));
+  let last = { s: cursor?.s || 0, n: cursor?.n || 0 };
+  let chain = Promise.resolve();
+  let stopped = false;
+  const unsub = fb.onSnapshot(q, snap => {
+    const changes = [];
+    let top = last;
+    for (const ch of snap.docChanges()) {
+      // This till's own unsent write echoes back first; it has no server time yet.
+      if (ch.type === "removed" || ch.doc.metadata?.hasPendingWrites) continue;
+      const d = ch.doc.data();
+      const t = d[SYNC_STAMP];
+      if (!t) continue;
+      if (t.seconds > top.s || (t.seconds === top.s && t.nanoseconds > top.n)) top = { s: t.seconds, n: t.nanoseconds };
+      const { [SYNC_STAMP]: _drop, ...item } = d;
+      changes.push({ ...item, id: item.id ?? ch.doc.id });
+    }
+    if (!changes.length) return;
+    last = top;
+    // In order, one at a time, so an older batch can never land after a newer one.
+    chain = chain.then(async () => {
+      let pending = [];
+      try { pending = await getPendingCatalogueWrites(license); } catch (_) {}
+      if (!stopped) onChanges(changes, top, new Set(pending.map(op => String(op.itemId))));
+    }).catch(e => console.error("[Catalogue] could not apply changes:", e?.message || e));
+  }, err => { stopped = true; if (onError) onError(err); });
+  return () => { stopped = true; unsub(); };
+}
+
+/** Make the cloud match these products (operator chose this till as correct). */
+export async function overwriteCloudProducts(items) {
+  if (!ready()) throw new Error("Catalogue cloud is not ready");
+  const list = (items || []).filter(i => i && i.id != null);
+  const now = new Date().toISOString();
+  for (let i = 0; i < list.length; i += 400) {
+    const batch = fb.writeBatch(fb.db);
+    for (const item of list.slice(i, i + 400)) {
+      batch.set(fb.doc(fb.db, "client_data", _lk, CATALOGUE_COLL, String(item.id)), { ...item, isDeleted: false, updatedAt: now, ...stamp() });
+    }
+    await batch.commit();
+  }
+  return list.length;
+}
+
 const _backfillSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export async function backfillCatalogue(items = [], opts = {}) {
@@ -321,7 +459,7 @@ export async function backfillCatalogue(items = [], opts = {}) {
       try {
         const batch = fb.writeBatch(fb.db);
         for (const item of chunk) {
-          batch.set(fb.doc(fb.db, "client_data", _lk, CATALOGUE_COLL, String(item.id)), { ...item, isDeleted: false });
+          batch.set(fb.doc(fb.db, "client_data", _lk, CATALOGUE_COLL, String(item.id)), { ...item, isDeleted: false, ...stamp() });
         }
         await batch.commit();
         lastError = null;

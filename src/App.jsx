@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { initializeApp } from "firebase/app";
-import { getFirestore, collection, query, where, getDocs, updateDoc, doc, addDoc, getDoc, onSnapshot, setDoc, deleteDoc, orderBy, limit, startAfter, arrayUnion, writeBatch, deleteField, connectFirestoreEmulator, runTransaction, getCountFromServer } from "firebase/firestore";
+import { getFirestore, collection, query, where, getDocs, updateDoc, doc, addDoc, getDoc, onSnapshot, setDoc, deleteDoc, orderBy, limit, startAfter, arrayUnion, writeBatch, deleteField, connectFirestoreEmulator, runTransaction, getCountFromServer, serverTimestamp, Timestamp } from "firebase/firestore";
 import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken, connectAuthEmulator } from "firebase/auth";
 import { getStorage, ref, uploadBytes, getDownloadURL } from "firebase/storage";
 import { isTrial, isTrialBuild, trialMeta, trialLicense, trialDaysLeft, trialExpired,
@@ -37,7 +37,7 @@ import { receiptToEscPos, receiptToSlices, drawQrMatrix } from "./lib/receiptRen
 import { mergeDeviceStatus, unconfirmedInvoices, reconcile as reconcileZatca, pruneQueue, isUnsent, isSignedQR, setupReminder, withinMs, zatcaLine, zatcaLineTax, zatcaIssueTime } from "./lib/zatcaSync.js";
 import { resolveKeyOnRestore as _resolveKeyOnRestore } from "./lib/syncMerge.js";
 import { initDeviceRegistry, claimDevicePrefix, isDeviceRegistryReady, newOwnerNonce } from "./lib/deviceRegistry.js";
-import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, getCatalogueCount, backfillCatalogue, retryPendingCatalogueWrites, getPendingCatalogueWrites, getCatalogueIdSets, purgeOldTombstones } from "./lib/catalogueCloud.js";
+import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, getCatalogueCount, backfillCatalogue, retryPendingCatalogueWrites, getPendingCatalogueWrites, getCatalogueIdSets, purgeOldTombstones, watchCatalogueChanges, applyCloudChanges, mergeMissingFromCloud } from "./lib/catalogueCloud.js";
 import { catalogueSubEnabled, setCatalogueSubEnabled, CATALOGUE_FLAG_KEY } from "./lib/catalogueFlag.js";
 import { markBackupPending as markCatalogueBackupPending, readBackupPending as readCatalogueBackupPending, clearBackupPending as clearCatalogueBackupPending, backupDecision as catalogueBackupDecision } from "./lib/catalogueBackup.js";
 import { initPurchaseStore, setPurchaseInvoicesLocal, loadPurchaseInvoices, flushPurchaseSync, subscribePurchaseChanges, getPurchaseRevision } from "./lib/purchaseStore.js";
@@ -55,6 +55,7 @@ import { ApprovalGate } from "./components/ApprovalGate.jsx";
 import { loyaltyRulesForProfile } from "./config/loyalty.js";
 import { LoyaltyPanel } from "./components/LoyaltyPanel.jsx";
 import { earnPoints, redeemValue, nextLoyaltyPoints } from "./lib/loyalty.js";
+import CatalogueCompare from "./components/CatalogueCompare.jsx";
 import { Card, Btn, Inp, Sel, TextArea, Slider, ToggleRow, Badge, StatCard, Modal, DataTable } from "./components/ui.jsx";
 import { TabBoundary, ErrorBoundary } from "./components/boundaries.jsx";
 import { AuditTrail } from "./screens/AuditTrail.jsx";
@@ -179,7 +180,7 @@ initCloudArchive({ db, doc, collection, setDoc, getDoc, getDocs, query, where, o
 // R1 — optional catalogue subcollection (one doc per product), for tenants whose
 // catalogue is too large for the 350 KB client_data blob. OFF by default; the
 // operator backfills and flips restopos_catalogue_subcollection during cutover.
-initCatalogueCloud({ db, doc, setDoc, deleteDoc, collection, getDocs, writeBatch, getCountFromServer, query, where });
+initCatalogueCloud({ db, doc, setDoc, deleteDoc, collection, getDocs, writeBatch, getCountFromServer, query, where, onSnapshot, serverTimestamp, Timestamp });
 // Per-licence (admin/server flag) OR synced account flag OR per-device override.
 function catalogueSubOn(){ return catalogueSubEnabled(); }
 // Make a freshly IMPORTED catalogue durable in the SAME session, instead of
@@ -525,7 +526,7 @@ const invoiceStorage = {
   save(inv) {
     const all=this.getAll(); if(all.find(i=>i.invoice_number===inv.invoice_number))return;
     all.unshift(inv);
-    safeSet(ZATCA_STORAGE_KEY,all.slice(0,ZATCA_LOCAL_CACHE_LIMIT));
+    LS.set(ZATCA_STORAGE_KEY,all.slice(0,ZATCA_LOCAL_CACHE_LIMIT));
     safeSet(ZATCA_LAST_HASH_KEY,inv.invoice_hash);
     // Fix: archive EVERY invoice to Firestore the moment it's generated — not just after it's
     // successfully reported. This is what makes 5-year retention safe even if Railway/ZATCA is
@@ -692,7 +693,8 @@ const invoiceStorage = {
       try{localStorage.setItem(ZATCA_RECONCILED_KEY,new Date().toISOString());}catch(e){}
     }
   },
-  getAll() { try{return JSON.parse(localStorage.getItem(ZATCA_STORAGE_KEY)||"[]");}catch{return [];} },
+  // Copies, as before: callers sort, prepend to and edit what they get back.
+  getAll() { const a=LS.get(ZATCA_STORAGE_KEY); return Array.isArray(a)?a.map(i=>({...i})):[]; },
   getOne(n) { return this.getAll().find(i=>i.invoice_number===n)||null; },
   // Fix: rebuilds the local cache + ICV counter + hash chain from the permanent Firestore
   // archive. Call this once on app load — it's a no-op (besides a continuity check) if
@@ -723,7 +725,7 @@ const invoiceStorage = {
         const byNumber = new Map(local.map(i=>[i.invoice_number,i]));
         for(const r of recent){ byNumber.set(r.invoice_number,{...byNumber.get(r.invoice_number),...r}); }
         const merged = Array.from(byNumber.values()).sort((a,b)=>(b.icv||0)-(a.icv||0));
-        safeSet(ZATCA_STORAGE_KEY,merged.slice(0,ZATCA_LOCAL_CACHE_LIMIT));
+        LS.set(ZATCA_STORAGE_KEY,merged.slice(0,ZATCA_LOCAL_CACHE_LIMIT));
       }
       try{window.dispatchEvent(new Event("restopos-invoice"));}catch(e){}
       // Whatever the server just returned is, by definition, filed.
@@ -781,8 +783,7 @@ const fatooraQueue = {
 // because they hold no certificate. Queueing their invoices would make the
 // background sync fail forever against a device ZATCA has never heard of.
 function isPhase2Active(){
-  try{ return JSON.parse(localStorage.getItem("restopos_zatca_phase2_status")||"{}").productionReady===true; }
-  catch{ return false; }
+  return LS.get("restopos_zatca_phase2_status")?.productionReady===true;
 }
 
 // Asks the ZATCA service whether this shop is activated and what became of this
@@ -824,7 +825,7 @@ async function _syncPhase2Status(licenseKey){
     if(!d)return;
     const r=reconcileZatca({invoices:invoiceStorage.getAll(),queue:fatooraQueue.getQueue(),asked,answers:d.invoices||{}});
     if(!r.changed)continue;
-    safeSet(ZATCA_STORAGE_KEY,r.invoices);
+    LS.set(ZATCA_STORAGE_KEY,r.invoices);
     fatooraQueue.save(r.queue);
     if(r.backfilled)console.log(`[ZATCA] ${r.backfilled} unreported invoice(s) queued.`);
     try{window.dispatchEvent(new Event("restopos-invoice"));}catch(_){}
@@ -864,7 +865,7 @@ function notifyZatca(detail){
 // ZATCA Phase 2 microservice (signs invoice + reports to FATOORA)
 const ZATCA_SERVICE_URL = BACKEND_URL;
 // Reads from onboarding saved status — true when the service environment is production
-const IS_PRODUCTION_ENV = (()=>{ try{ return JSON.parse(localStorage.getItem("restopos_zatca_phase2_status")||"{}").environment==="production"; }catch{ return false; } })();
+const IS_PRODUCTION_ENV = LS.get("restopos_zatca_phase2_status")?.environment==="production";
 
 // UN/CEFACT 4461 payment means codes. ZATCA requires one on every standard
 // (B2B) document and on every credit or debit note.
@@ -926,7 +927,7 @@ function simulateZatcaSubmission(inv, { cleared = false } = {}) {
         ? { ...i, zatca_reported: true, zatca_cleared: cleared, phase: 2, trial_simulated: true }
         : i
     );
-    safeSet(ZATCA_STORAGE_KEY, all);
+    LS.set(ZATCA_STORAGE_KEY,all);
   } catch (e) { /* storage best-effort */ }
   fatooraQueue.markSent(inv.invoice_number);
   try { window.dispatchEvent(new Event("restopos-invoice")); } catch (e) {}
@@ -980,7 +981,7 @@ async function reportToFatoora(inv) {
           ? { ...i, zatca_reported: reported, zatca_pending_report: queuedForRetry, zatca_rejected: rejected, zatca_error: rejected ? (data.error || null) : null, phase: 2, icv: data.icv ?? i.icv, signed_invoice_hash: data.invoiceHash || i.invoice_hash_base64, signed_qr_string: data.qr || i.qr_string, signed_xml: data.signedXml || null }
           : i
       );
-      safeSet(ZATCA_STORAGE_KEY, all);
+      LS.set(ZATCA_STORAGE_KEY,all);
     } catch (e) { /* storage best-effort */ }
 
     if (rejected) fatooraQueue.markRejected(inv.invoice_number);
@@ -1073,7 +1074,7 @@ async function clearanceB2BInvoice(inv) {
         ? { ...i, zatca_reported: true, zatca_cleared: true, phase: 2, icv: data.icv ?? i.icv, signed_invoice_hash: data.invoiceHash || i.invoice_hash_base64, signed_qr_string: data.qr || i.qr_string, signed_xml: data.signedXml || null, cleared_xml: legalXml }
         : i
     );
-    safeSet(ZATCA_STORAGE_KEY, all);
+    LS.set(ZATCA_STORAGE_KEY,all);
   } catch (e) {}
   fatooraQueue.markSent(inv.invoice_number);
   notifyZatca({ level:"success", title:"Cleared by ZATCA",
@@ -1520,7 +1521,7 @@ async function restoreFromFirestore(licenseKey){
       if(cloudCount==null || cloudCount>localLen){
         const cloudItems=await loadCatalogueCloud();
         if(cloudItems&&cloudItems.length>localLen){
-          LS.set("restopos_items",cloudItems);
+          LS.set("restopos_items",mergeMissingFromCloud(LS.get("restopos_items"),cloudItems));
           try{ localStorage.setItem(CATALOGUE_FLAG_KEY,"true"); }catch(_){}
           restored++;
           console.log(`[Catalogue] Restored ${cloudItems.length} products from the cloud subcollection`);
@@ -2512,15 +2513,29 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.24.0";
-const APP_VERSION_FULL="RestoPOS v29.24.0 · ZATCA Phase 2";
+const APP_VERSION="v29.25.0";
+const APP_VERSION_FULL="RestoPOS v29.25.0 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
+    version:"v29.25.0",
+    date:"02 Jan 2027",
+    badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "💾 Fixed busy tills running out of storage. Saved e-invoices filled the small space the browser gives the app, and then other things could not be saved on that till. They now live in a much larger space. Nothing is deleted, and it happens by itself the first time the till opens this version.",
+      "🛟 A till that is completely out of storage now still opens. Before, it could show a blank screen after a restart.",
+      "🧾 ZATCA Phase 2: once your shop is activated, every till now shows it. A till that was out of storage could keep saying \"ZATCA P1\" and \"setup is not finished\" even though activation had succeeded.",
+      "🏷️ A price or product you change on one till now reaches your other tills in seconds, without pressing Sync. An old price can no longer come back when a till syncs. Every till needs this version.",
+      "⚖️ New: Menu Items → Compare tills. If your tills already show different prices, this lists them side by side so you can choose the correct one. Your choice goes to every till.",
+      "📦 Purchase invoices that were saved to your account but not visible on a full till appear in its list again.",
+    ],
+  },
+  {
     version:"v29.24.0",
     date:"01 Jan 2027",
-    badge:"Latest",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "🧾 Supermarket tills now show live ZATCA reporting status right in the top bar, next to the zoom buttons: how many invoices are still Pending, how many are Submitting to ZATCA right now, and how many have been Submitted. At a glance you can see e-invoices are going through — without opening a report. If any invoice is near its 24-hour deadline or was rejected, a clear alert appears beside the counts. (This shows on supermarket tills only; restaurant mode is unchanged.)",
@@ -10017,7 +10032,8 @@ function CategoryManager({categories,saveCategories,items,setItems}){
 // ═══════════════════════════════════════════════════════════════════
 // CREATE — Menu Management
 // ═══════════════════════════════════════════════════════════════════
-function Create({items,setItems,promos,setPromos,lang="en",onRecoverCatalogue}){
+function Create({items,setItems,promos,setPromos,lang="en",onRecoverCatalogue,compareWith}){
+  const [showCompare,setShowCompare]=useState(false);
   const _t=s=>t(s,lang);
   const [tab,setTab]=useState("items");const [showItemModal,setShowItemModal]=useState(false);const [editItem,setEditItem]=useState(null);const [showBarcodeModal,setShowBarcodeModal]=useState(false);const [barcodeItem,setBarcodeItem]=useState(null);const [barcodeInput,setBarcodeInput]=useState("");const [showPromoModal,setShowPromoModal]=useState(false);const [editPromo,setEditPromo]=useState(null);
   const [categories,setCategories]=useState(()=>LS.get("restopos_categories")||SEED_CATEGORIES);const [newCat,setNewCat]=useState("");
@@ -10299,7 +10315,7 @@ function Create({items,setItems,promos,setPromos,lang="en",onRecoverCatalogue}){
         </div>}
     </Modal>}
     <div style={{display:"flex",gap:8,marginBottom:20}}>{[[`items`,`🍔 ${_t("Items")}`],[`categories`,`📂 ${_t("Categories")}`],[`promos`,`🏷️ ${_t("Promo Codes")}`]].map(([id,label])=><button key={id} onClick={()=>setTab(id)} style={{padding:"8px 16px",borderRadius:8,border:`1.5px solid ${tab===id?C.primary:C.border}`,background:tab===id?C.primaryLight:"#fff",color:tab===id?C.primary:C.textMid,fontFamily:"inherit",fontSize:13,fontWeight:600,cursor:"pointer"}}>{label}</button>)}</div>
-    {tab==="items"&&<Card><div style={{display:"flex",justifyContent:"space-between",marginBottom:16,gap:8,flexWrap:"wrap"}}><div style={{fontSize:15,fontWeight:700}}>{_t("Menu Items")} ({filteredItems.length}{filteredItems.length!==items.length?`/${items.length}`:""})</div><div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>{bulkTx&&(bulkTx.running?<span style={{fontSize:11,color:C.textMid,fontWeight:600}}>🌐 {bulkTx.done}/{bulkTx.total}…</span>:<span style={{fontSize:11,color:C.success,fontWeight:600}}>✓ {bulkTx.filled} filled{bulkTx.failed?` · ${bulkTx.failed} failed`:""}</span>)}<Btn size="sm" variant="outline" onClick={runBulkTranslate} disabled={!!(bulkTx&&bulkTx.running)} title="Fill missing English/Arabic names automatically">🌐 {_t("Translate")}</Btn><Btn size="sm" variant="outline" onClick={()=>setShowImport(true)}>📥 {_t("Import")}</Btn>{onRecoverCatalogue&&<Btn size="sm" variant="outline" onClick={onRecoverCatalogue} title={_t("Missing products? Reload the full catalogue from the cloud.")}>☁️ {_t("Recover")}</Btn>}{dupRemovable>0&&<Btn size="sm" variant="outline" onClick={()=>setShowDupes(true)} title={_t("Find and remove duplicate products (same name, barcode & price)")}>🧹 {_t("Duplicates")} ({dupRemovable})</Btn>}{conflictGroups.length>0&&<Btn size="sm" variant="outline" onClick={()=>setShowConflicts(true)} title={_t("One barcode shared by 2+ products — scan picks the wrong one. Fix here.")} style={{borderColor:C.danger,color:C.danger}}>🔀 {_t("Barcode conflicts")} ({conflictGroups.length})</Btn>}<Btn size="sm" onClick={()=>openItemModal()}>+ {_t("New")}</Btn></div></div>
+    {tab==="items"&&<Card><div style={{display:"flex",justifyContent:"space-between",marginBottom:16,gap:8,flexWrap:"wrap"}}><div style={{fontSize:15,fontWeight:700}}>{_t("Menu Items")} ({filteredItems.length}{filteredItems.length!==items.length?`/${items.length}`:""})</div><div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>{bulkTx&&(bulkTx.running?<span style={{fontSize:11,color:C.textMid,fontWeight:600}}>🌐 {bulkTx.done}/{bulkTx.total}…</span>:<span style={{fontSize:11,color:C.success,fontWeight:600}}>✓ {bulkTx.filled} filled{bulkTx.failed?` · ${bulkTx.failed} failed`:""}</span>)}<Btn size="sm" variant="outline" onClick={runBulkTranslate} disabled={!!(bulkTx&&bulkTx.running)} title="Fill missing English/Arabic names automatically">🌐 {_t("Translate")}</Btn><Btn size="sm" variant="outline" onClick={()=>setShowImport(true)}>📥 {_t("Import")}</Btn>{onRecoverCatalogue&&<Btn size="sm" variant="outline" onClick={onRecoverCatalogue} title={_t("Missing products? Reload the full catalogue from the cloud.")}>☁️ {_t("Recover")}</Btn>}{compareWith&&<Btn size="sm" variant="outline" onClick={()=>setShowCompare(true)} title={_t("Prices different between tills? Compare this till with your account.")}>⚖️ {_t("Compare tills")}</Btn>}{showCompare&&<CatalogueCompare items={items} licenseKey={compareWith.licenseKey} onApply={compareWith.onApply} onClose={()=>setShowCompare(false)} lang={lang}/>}{dupRemovable>0&&<Btn size="sm" variant="outline" onClick={()=>setShowDupes(true)} title={_t("Find and remove duplicate products (same name, barcode & price)")}>🧹 {_t("Duplicates")} ({dupRemovable})</Btn>}{conflictGroups.length>0&&<Btn size="sm" variant="outline" onClick={()=>setShowConflicts(true)} title={_t("One barcode shared by 2+ products — scan picks the wrong one. Fix here.")} style={{borderColor:C.danger,color:C.danger}}>🔀 {_t("Barcode conflicts")} ({conflictGroups.length})</Btn>}<Btn size="sm" onClick={()=>openItemModal()}>+ {_t("New")}</Btn></div></div>
       <div style={{display:"flex",gap:8,marginBottom:14,flexWrap:"wrap"}}>
         <div style={{flex:1,minWidth:180,position:"relative"}}>
           <span style={{position:"absolute",left:12,top:"50%",transform:"translateY(-50%)",fontSize:14,color:C.textLight}}>🔍</span>
@@ -15831,7 +15847,7 @@ function BackupManager({sales,items,lang="en"}){
         if(data.settings?.dashboardConfig)LS.set("restopos_dashboard_config",data.settings.dashboardConfig);
         if(data.settings?.tables)LS.set("restopos_tables",data.settings.tables);
         if(data.settings?.promos)LS.set("restopos_promos",data.settings.promos);
-        if(data.zatcaInvoices)safeSet("zatca_invoices_v2",data.zatcaInvoices);
+        if(data.zatcaInvoices)LS.set("zatca_invoices_v2",data.zatcaInvoices);
         alert("✅ Backup restored successfully! Reloading app...");
         setTimeout(()=>window.location.reload(),1000);
       }catch(err){alert("Failed to restore: "+err.message);}
@@ -18934,7 +18950,7 @@ export default function App(){
         console.log(`[Draft] Cleared ${yesterdayDrafts.size} draft invoices from ${lastActiveDay}`);
       }
     }
-    localStorage.setItem("restopos_last_active_day",TODAY);
+    safeSet("restopos_last_active_day",TODAY); // must not throw: on a full till that stopped the whole app opening
   },[]);
 
   // LOCAL-FIRST RECOVERY — rebuild from the desktop file BEFORE any cloud work.
@@ -19767,14 +19783,50 @@ export default function App(){
     const cloudLen=cloudItems.length;
     const apply=force ? (cloudLen>0 && cloudLen>=localLen) : (cloudLen>localLen);
     if(apply){
-      LS.set("restopos_items",cloudItems);
-      _setItems(cloudItems);
+      // Recover (force) takes the cloud copy as it is. The automatic path only adds
+      // what this till is missing, so it can never put back an old price.
+      const next=force?cloudItems:mergeMissingFromCloud(LS.get("restopos_items"),cloudItems);
+      LS.set("restopos_items",next);
+      _setItems(next);
       // Persist the mode locally so later boots hydrate without hitting the race.
       if(!catalogueSubOn()){ try{ setCatalogueSubEnabled(true); }catch(e){} }
       return {ok:true,changed:cloudLen!==localLen,cloud:cloudLen,local:localLen};
     }
     return {ok:true,changed:false,cloud:cloudLen,local:localLen};
   }
+  // ── Live product sync between tills ────────────────────────────────────────
+  // A price changed on one till reaches the others within seconds. Before this,
+  // a till only ever pulled products when the cloud held MORE of them, so a price
+  // edit (same count) never arrived and each till kept its own price.
+  function foldInProducts(changes,pendingIds){
+    _setItems(prev=>{
+      const next=applyCloudChanges(prev,changes,pendingIds);
+      if(next!==prev)LS.set("restopos_items",next);
+      return next;
+    });
+  }
+  useEffect(()=>{
+    const lk=license?.licenseKey;
+    if(TRIAL||!lk)return;
+    let stop=null;
+    const start=()=>{
+      if(stop||!catalogueSubOn()||navigator.onLine===false)return;
+      const saved=LS.get("restopos_catalogue_cursor");
+      stop=watchCatalogueChanges(lk,saved?.lk===lk?saved:null,{
+        onChanges:(changes,cursor,pendingIds)=>{
+          foldInProducts(changes,pendingIds);
+          // Moved on only after the products have had time to reach disk; a crash in
+          // between just means reading those few again.
+          setTimeout(()=>LS.set("restopos_catalogue_cursor",{lk,...cursor}),3000);
+        },
+        onError:e=>{ stop=null; console.warn("[Catalogue] live sync paused, will retry:",e?.message||e); },
+      });
+    };
+    // Starts after the boot hydrate (9.8s) and picks the till up again after an
+    // error, a reconnect, or a switch to per-product storage.
+    const first=setTimeout(start,15000), again=setInterval(start,60000);
+    return ()=>{ clearTimeout(first); clearInterval(again); if(stop)stop(); };
+  },[license?.licenseKey]);
   // ── Durable catalogue backup (imports can't be lost) ───────────────────────
   // After an import, the catalogue must reach the per-product subcollection — the
   // only place a large catalogue survives, since it can't fit the 350 KB blob.
@@ -19892,7 +19944,10 @@ export default function App(){
       // list adds no protection and risks enshrining a bad state. Trigger at ~60% of
       // the 350 KB per-key budget (migrate BEFORE the wall), with a count fallback.
       let bytes=0; try{ bytes=new TextEncoder().encode(JSON.stringify(local)).length; }catch(_){ bytes=0; }
-      const atRisk = bytes>=210000 || local.length>=1000;
+      // Live product sync between tills needs one document per product, so a
+      // supermarket moves over at any real size, not only when the blob is near full.
+      const atRisk = bytes>=210000 || local.length>=1000
+        || (isSupermarket(LS.get("restopos_license_v2")) && local.length>=50);
       if(!atRisk) return;
       // PUSH: additive backfill, then flip the flag only on success (a failed
       // backfill throws out of backfillCatalogue, so the flag stays off and we
@@ -20343,7 +20398,8 @@ export default function App(){
         {screen==="dashboard"&&<Dashboard sales={allSales} items={items} license={license} lang={lang}/>}
         {screen==="pos"&&<POS items={items} setItems={setItems} sales={sales} setSales={setSales} tables={tables} setTables={setTables} promos={promos} license={license} lang={lang} currentUser={currentUser}/>}
         {screen==="settings"&&<Settings company={company} setCompany={setCompany} tables={tables} setTables={setTables} license={license} onClearLicense={handleClearLicense} onSwitchAccount={handleSwitchAccount} pins={pins} setPins={setPins} invoiceFormat={invoiceFormat} setInvoiceFormat={setInvoiceFormat} lang={lang} onLangChange={handleLangChange} sales={allSales} items={items}/>}
-        {screen==="create"&&<Create items={items} setItems={setItems} promos={promos} setPromos={setPromos} lang={lang} onRecoverCatalogue={recoverCatalogueUI}/>}
+        {screen==="create"&&<Create items={items} setItems={setItems} promos={promos} setPromos={setPromos} lang={lang} onRecoverCatalogue={recoverCatalogueUI}
+          compareWith={!TRIAL&&isOnline&&license?.licenseKey&&catalogueSubOn()?{licenseKey:license.licenseKey,onApply:foldInProducts}:null}/>}
         {screen==="appOrders"&&isIntegrationBiz&&<AppIntegration loadStatus={loadIntegrationStatus} subscribeOrders={subscribeAppOrders} loadReport={loadIntegrationReport} deviceBranch={appDeviceBranch} lockBranch={currentUser?.role!=="Admin"?appDeviceBranch:null} onSetDeviceBranch={currentUser?.role==="Admin"?setAppDeviceBranch:null}/>}
         {screen==="transactions"&&<Transactions sales={allSales} setSales={setSales} license={license} lang={lang} autoSyncStatus={autoSyncStatus} archiveIndex={archiveIndex} fetchCloudRange={fetchCloudRange} cloudLoading={cloudLoading} cloudError={cloudError}/>}
         {/* P&L moved to Financials tab */}
