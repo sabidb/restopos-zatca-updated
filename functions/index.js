@@ -1,9 +1,11 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
+import { onSchedule } from "firebase-functions/v2/scheduler";
 import { initializeApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import { getAuth } from "firebase-admin/auth";
 import crypto from "crypto";
 import bcrypt from "bcryptjs";
+import { businessDateStr, planAccountSends } from "./reportSchedules.js";
 
 initializeApp();
 const db = getFirestore();
@@ -756,3 +758,123 @@ export const zatcaExport = onCall({ cors: true, region: "us-central1" }, async (
       : null,
   };
 });
+
+// ═══════════════════════════════════════════════════════════════════
+// SCHEDULED REPORTS — nightly email delivery
+//
+// The till saves a schedule in Settings → Reports → Scheduled Reports; the app
+// mirrors it to Firestore at
+//   client_data/{licenseKey}/report_schedules/config  → { schedules:[…] }
+// This function runs once a day (07:00 Asia/Riyadh) and, for every approved
+// account, emails each schedule that is due today (daily every day, weekly on
+// Mondays, monthly on the 1st). The period's numbers are computed from the
+// account's archived invoices. lastSent (a YYYY-MM-DD stamp) makes a re-run the
+// same day a no-op, so a retry never double-sends.
+//
+// Deploy needs the Blaze plan (Cloud Scheduler). The report email uses the same
+// EmailJS service as the password-reset mail; it needs ONE new EmailJS template
+// whose id is EMAILJS_REPORT_TEMPLATE below, with parameters: to_email, to_name,
+// business_name, report_name, period_label, orders, revenue, vat, net,
+// currency, report_text (a ready-made plain-text body).
+// ═══════════════════════════════════════════════════════════════════
+const EMAILJS_REPORT_TEMPLATE = "template_report01"; // create this in EmailJS; see note above
+
+async function sendReportEmail(params, accessToken) {
+  const resp = await fetch("https://api.emailjs.com/api/v1.0/email/send", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      service_id: EMAILJS_SERVICE,
+      template_id: EMAILJS_REPORT_TEMPLATE,
+      user_id: EMAILJS_PUBLIC_KEY,
+      accessToken,
+      template_params: params,
+    }),
+  });
+  if (!resp.ok) {
+    throw new Error(`EmailJS ${resp.status} ${await resp.text().catch(() => "")}`.slice(0, 300));
+  }
+}
+
+// How many accounts to process in one run, to stay well inside the timeout.
+const REPORTS_MAX_ACCOUNTS = 2000;
+// Cap invoices read per report so one huge monthly period can't run away.
+const REPORTS_MAX_INVOICES = 20000;
+
+/**
+ * The whole nightly run, with the email sender injected so it can be exercised
+ * against the Firestore emulator without touching EmailJS (see
+ * test/reportSchedules.integration.test.mjs). Reads approved accounts and their
+ * saved schedules, emails the ones due today, and stamps lastSent on the ones
+ * that went out. Returns a small summary for logging/tests.
+ */
+export async function runScheduledReports({ sendEmail, todayStr = businessDateStr(new Date()) }) {
+  const accounts = await db.collection("pending_activations").where("status", "==", "approved").limit(REPORTS_MAX_ACCOUNTS).get();
+  let sent = 0, failed = 0, accountsWithSchedules = 0;
+
+  for (const acctDoc of accounts.docs) {
+    const account = acctDoc.data() || {};
+    const licenseKey = acctDoc.id;
+    if (account.isActive === false) continue;
+
+    let schedules;
+    try {
+      const cfg = await db.collection("client_data").doc(licenseKey).collection("report_schedules").doc("config").get();
+      schedules = cfg.exists ? (cfg.data().schedules || []) : [];
+    } catch (e) { console.warn(`[Reports] ${licenseKey}: config read failed — ${e.message}`); continue; }
+    if (!schedules.length) continue;
+    accountsWithSchedules += 1;
+
+    // Load a date range's archived invoices for this account (capped).
+    const loadRange = async (from, to) => {
+      const snap = await db.collection("client_data").doc(licenseKey).collection("invoices")
+        .where("date", ">=", from).where("date", "<=", to).limit(REPORTS_MAX_INVOICES).get();
+      return snap.docs.map((d) => d.data());
+    };
+
+    let plan;
+    try {
+      plan = await planAccountSends({ account, schedules, todayStr, loadRange });
+    } catch (e) { console.warn(`[Reports] ${licenseKey}: planning failed — ${e.message}`); continue; }
+    if (!plan.length) continue;
+
+    const sentIds = new Set();
+    for (const job of plan) {
+      try {
+        await sendEmail(job.params);
+        sentIds.add(job.schedule.id);
+        sent += 1;
+      } catch (e) {
+        failed += 1;
+        console.error(`[Reports] ${licenseKey}: send failed for "${job.schedule.name}" — ${e.message}`);
+      }
+    }
+
+    // Stamp lastSent only on the schedules that actually went out, so a failed
+    // one is retried on the next run instead of being silently skipped.
+    if (sentIds.size) {
+      const updated = schedules.map((s) => (sentIds.has(s.id) ? { ...s, lastSent: todayStr } : s));
+      try {
+        await db.collection("client_data").doc(licenseKey).collection("report_schedules").doc("config")
+          .set({ schedules: updated, updatedAt: new Date().toISOString() }, { merge: true });
+      } catch (e) { console.warn(`[Reports] ${licenseKey}: lastSent write failed — ${e.message}`); }
+    }
+  }
+  return { accountsWithSchedules, sent, failed };
+}
+
+export const sendScheduledReports = onSchedule(
+  { schedule: "0 7 * * *", timeZone: "Asia/Riyadh", region: "us-central1", timeoutSeconds: 540, memory: "512MiB" },
+  async () => {
+    const todayStr = businessDateStr(new Date());
+    const accessToken = await getSecret("emailjsPrivateKey");
+    if (!accessToken) { console.error("[Reports] no emailjsPrivateKey secret — aborting run."); return; }
+    const summary = await runScheduledReports({
+      sendEmail: (params) => sendReportEmail(params, accessToken),
+      todayStr,
+    });
+    const { accountsWithSchedules, sent, failed } = summary;
+
+    console.log(`[Reports] run ${todayStr}: ${accountsWithSchedules} account(s) with schedules, ${sent} sent, ${failed} failed.`);
+  },
+);
