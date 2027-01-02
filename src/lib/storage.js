@@ -1,3 +1,4 @@
+import { isBigKey, joinCopies, makeBigStorage } from "./bigStorage.js";
 const DB="restopos-large-storage", STORE="large_values";
 const memory=new Map(); let dbPromise=null;
 
@@ -36,6 +37,7 @@ export function isQuotaError(e){
       || e.code===22 || e.code===1014;
 }
 
+const _failed = new Set();
 // Quota-aware localStorage write. Same key, same JSON format as a plain
 // setItem — on success it is byte-identical to the old code path. On failure
 // it emits a visible warning instead of silently dropping the data.
@@ -45,9 +47,12 @@ export function safeSet(key, value){
   try{
     if(!_backend) throw new Error("no storage backend");
     _backend.setItem(key, str);
+    // The save that failed has now worked: take the warning down by itself.
+    if(_failed.delete(key) && !_failed.size) emitStorageWarning({ type:"cleared" });
     return true;
   }catch(e){
     const quota = isQuotaError(e);
+    _failed.add(key);
     console.error("[Storage] Could not persist", key, e?.message||e);
     emitStorageWarning({ type: quota?"quota":"error", key, message: e?.message||String(e) });
     return false;
@@ -91,7 +96,42 @@ function openDB(){
 async function readLarge(k){const d=await openDB();return new Promise((resolve,reject)=>{const tx=d.transaction(STORE,"readonly"),r=tx.objectStore(STORE).get(k);r.onsuccess=()=>resolve(r.result?.value??null);r.onerror=()=>reject(r.error);});}
 async function writeLarge(k,v){const d=await openDB();return new Promise((resolve,reject)=>{const tx=d.transaction(STORE,"readwrite");tx.objectStore(STORE).put({key:k,value:v,updatedAt:Date.now()});tx.oncomplete=()=>resolve(true);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);});}
 async function deleteLarge(k){const d=await openDB();return new Promise((resolve,reject)=>{const tx=d.transaction(STORE,"readwrite");tx.objectStore(STORE).delete(k);tx.oncomplete=()=>resolve(true);tx.onerror=()=>reject(tx.error);});}
+// ── Growing data → IndexedDB (see bigStorage.js) ───────────────────
+const BIG="ls::";
+async function installBigStorage(){
+ if(!invoicesInIdb())return; // trials: see below
+ const real=localStorage,legacy=[];
+ for(let i=0;i<real.length;i++){const k=real.key(i);if(isBigKey(k))legacy.push([k,real.getItem(k)]);}
+ const big=new Map();
+ const d=await openDB();
+ await new Promise((resolve,reject)=>{
+  const tx=d.transaction(STORE,"readwrite"),st=tx.objectStore(STORE),q=st.getAll(IDBKeyRange.bound(BIG,BIG+"\uffff"));
+  q.onsuccess=()=>{
+   for(const row of q.result)big.set(row.key.slice(BIG.length),row.value);
+   for(const [k,v] of legacy){const joined=joinCopies(big.get(k)??null,v);big.set(k,joined);st.put({key:BIG+k,value:joined,updatedAt:Date.now()});}
+  };
+  tx.oncomplete=()=>resolve();tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);
+ });
+ // Two windows of the same till each hold a copy in memory; keep them in step.
+ const channel=typeof BroadcastChannel==="undefined"?null:new BroadcastChannel("restopos-big-storage");
+ if(channel)channel.onmessage=({data})=>{if(data.v===null)big.delete(data.k);else big.set(data.k,data.v);};
+ const persist=(k,v)=>{
+  try{channel?.postMessage({k,v});}catch{}
+  (v===null?deleteLarge(BIG+k):writeLarge(BIG+k,v)).catch(e=>{
+   console.error("[Storage] Could not persist",k,e?.message||e);
+   if(v===null)return;
+   // Last resort; picked up and joined again on the next start.
+   try{real.setItem(k,v);}catch(err){emitStorageWarning({type:isQuotaError(err)?"quota":"error",key:k,message:err?.message||String(err)});}
+  });
+ };
+ const shim=makeBigStorage(real,big,persist);
+ Object.defineProperty(window,"localStorage",{value:shim,configurable:true,writable:false});
+ _backend=shim;
+ // Freed only now: IndexedDB has confirmed every one of them and the shim serves them.
+ for(const [k] of legacy)real.removeItem(k);
+}
 export async function hydrateLargeStorage(){
+ try{await installBigStorage();}catch(e){console.warn("[Storage] Growing data stays in localStorage:",e?.message||e);}
  await hydrateInvoices();
  const key=keyFor("restopos_items");
  try{const saved=await readLarge(key);if(saved!==null){memory.set(key,saved);try{localStorage.removeItem("restopos_items");localStorage.setItem("restopos_items__idb","1");}catch{}return {source:"indexeddb",count:saved.length||0};}}catch(e){console.warn("[Storage] IndexedDB read failed:",e?.message||e);}

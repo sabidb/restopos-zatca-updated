@@ -64,3 +64,19 @@ test("a full till still remembers that ZATCA is activated, but does not pretend 
   assert.equal(LS.get("restopos_sales"), null);
   __setStorageBackend(null);
 });
+
+test("big storage behaves like localStorage but keeps growing data out of it", async () => {
+  const { makeBigStorage, joinCopies } = await import("./bigStorage.js");
+  const m = new Map([["restopos_vno", "7"]]);
+  const real = { getItem: k => m.get(k) ?? null, setItem: (k, v) => m.set(k, v), removeItem: k => m.delete(k), key: i => [...m.keys()][i] ?? null, get length() { return m.size; }, clear: () => m.clear() };
+  const disk = new Map(), ls = makeBigStorage(real, new Map(), (k, v) => (v === null ? disk.delete(k) : disk.set(k, v)));
+  ls.setItem("restopos_sales_2026-12", "[1]"); ls.setItem("restopos_sales", "[2]");
+  assert.deepEqual([m.has("restopos_sales_2026-12"), m.get("restopos_sales"), disk.get("restopos_sales_2026-12")], [false, "[2]", "[1]"]);
+  assert.deepEqual(Array.from({ length: ls.length }, (_, i) => ls.key(i)).sort(), ["restopos_sales", "restopos_sales_2026-12", "restopos_vno"]);
+  ls.removeItem("restopos_sales_2026-12");
+  assert.equal(ls.getItem("restopos_sales_2026-12"), null);
+  assert.equal(disk.size, 0);
+  const j = JSON.parse(joinCopies('[{"id":1,"updatedAt":"2"},{"id":2}]', '[{"id":1,"updatedAt":"1","old":1},{"id":3}]'));
+  assert.deepEqual(j, [{ id: 1, updatedAt: "2" }, { id: 2 }, { id: 3 }]);
+  assert.equal(joinCopies(null, "[9]"), "[9]");
+});

@@ -2524,7 +2524,7 @@ const CHANGELOG=[
     badge:"Latest",
     badgeColor:"#10b981",
     notes:[
-      "💾 Fixed busy tills running out of storage. Saved e-invoices filled the small space the browser gives the app, and then other things could not be saved on that till. They now live in a much larger space. Nothing is deleted, and it happens by itself the first time the till opens this version.",
+      "💾 The red \"storage may be full\" warning is fixed at its source. The browser gives the app only a small space, and e-invoices, sales history, purchases, stock movements and logs filled it over time. They now live in a much larger space on the same device. Nothing is deleted, and it happens by itself the first time the till opens this version.",
       "🛟 A till that is completely out of storage now still opens. Before, it could show a blank screen after a restart.",
       "🧾 ZATCA Phase 2: once your shop is activated, every till now shows it. A till that was out of storage could keep saying \"ZATCA P1\" and \"setup is not finished\" even though activation had succeeded.",
       "🏷️ A price or product you change on one till now reaches your other tills in seconds, without pressing Sync. An old price can no longer come back when a till syncs. Every till needs this version.",
@@ -15647,7 +15647,7 @@ function StorageWarningNotice(){
   const [warn,setWarn]=useState(null); // {type,key?,pct?}
   const [dismissed,setDismissed]=useState(false);
   useEffect(()=>{
-    const off=onStorageWarning((d)=>{ setWarn(d); setDismissed(false); });
+    const off=onStorageWarning((d)=>{ setWarn(d.type==="cleared"?null:d); setDismissed(false); });
     // Proactive check now and every few minutes so the operator is warned
     // BEFORE a write fails rather than after.
     checkStoragePressure().catch(()=>{});
@@ -15659,7 +15659,7 @@ function StorageWarningNotice(){
   const pctTxt=typeof warn.pct==="number"?` (${Math.round(warn.pct*100)}% full)`:"";
   return <div role="alert" style={{padding:"8px 12px",background:pressure?"#fff7ed":"#fef2f2",borderBottom:`1px solid ${pressure?"#d97706":"#dc2626"}`,color:pressure?"#7c2d12":"#7f1d1d",fontSize:11.5,fontWeight:700,display:"flex",flexWrap:"wrap",gap:6,alignItems:"center"}}>
     <span>{pressure?`⚠ This device's storage is almost full${pctTxt}`:"⚠ A save to this device failed — storage may be full"}</span>
-    <span style={{fontWeight:500}}>· Your data is backed up to the cloud. To be safe, sync now and free up space (clear old downloads/tabs) on this device.</span>
+    <span style={{fontWeight:500}}>· {pressure?"Free up disk space on this computer.":"Stay online and do not clear browser data. Reopen the app to retry; if this message returns, contact support."}</span>
     {warn.key&&!pressure&&<span style={{fontWeight:500,opacity:.85}}>· ({warn.key})</span>}
     <button onClick={()=>setDismissed(true)} style={{marginLeft:"auto",background:"transparent",border:"none",color:"inherit",fontWeight:800,cursor:"pointer",fontSize:13,fontFamily:"inherit"}} aria-label="Dismiss">✕</button>
   </div>;
