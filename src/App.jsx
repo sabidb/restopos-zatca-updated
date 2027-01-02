@@ -2520,15 +2520,24 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.25.1";
-const APP_VERSION_FULL="RestoPOS v29.25.1 · ZATCA Phase 2";
+const APP_VERSION="v29.25.2";
+const APP_VERSION_FULL="RestoPOS v29.25.2 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
-    version:"v29.25.1",
+    version:"v29.25.2",
     date:"02 Jan 2027",
     badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "📧 Daily report by email: RestoPOS can now email you the full report of the day every night at 12:05 AM, with all your tills added together. It works even when the tills are off. Ask RestoPOS support to switch it on for your email address.",
+    ],
+  },
+  {
+    version:"v29.25.1",
+    date:"02 Jan 2027",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "🧾 ZATCA Phase 2: a second till now recognises that your shop is activated. Only the till where the OTP was entered did before; the others kept showing \"ZATCA P1\" and \"setup is not finished\" and did not report their sales. No new OTP is needed.",
@@ -17108,7 +17117,7 @@ function ScheduledReports({sales,items}){
     <div>
       <div style={{marginBottom:20}}>
         <div style={{fontSize:20,fontWeight:800}}>📅 Scheduled Reports</div>
-        <div style={{fontSize:13,color:C.textMid,marginTop:4}}>Set up automatic report delivery (email delivery requires backend configuration)</div>
+        <div style={{fontSize:13,color:C.textMid,marginTop:4}}>Automatic daily email is switched on by RestoPOS support</div>
       </div>
       <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:20,alignItems:"start"}}>
         <Card>
@@ -17124,7 +17133,7 @@ function ScheduledReports({sales,items}){
             {saved&&<span style={{fontSize:12,color:C.success,fontWeight:700}}>✓ Schedule saved!</span>}
           </div>
           <div style={{marginTop:14,padding:"10px 14px",background:C.warningLight,border:`1px solid ${C.warning}44`,borderRadius:8,fontSize:12,color:C.warning,fontWeight:600}}>
-            ⚠️ Email delivery requires a backend (Firebase Functions + SendGrid/SMTP). Schedules are saved and ready — contact RestoPOS support to enable email delivery for your account.
+            ⚠️ Schedules added here are only saved on this device and do not send email. To get the full daily report by email every night at 12:05 AM, ask RestoPOS support to switch it on for your address.
           </div>
         </Card>
         <div style={{display:"flex",flexDirection:"column",gap:14}}>

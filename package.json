@@ -8,6 +8,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "test": "node --test src/lib/*.test.mjs",
+    "build:report-engine": "node tools/build-report-engine.mjs",
     "test:emulator": "node --test 'test/emulator/*.test.mjs'"
   },
   "dependencies": {

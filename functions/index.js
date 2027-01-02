@@ -1,9 +1,11 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
+import { onSchedule } from "firebase-functions/v2/scheduler";
 import { initializeApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import { getAuth } from "firebase-admin/auth";
 import crypto from "crypto";
 import bcrypt from "bcryptjs";
+import { makeDailyEmail, parseEmails, riyadhDay, shiftDay } from "./dailyEmail.js";
 
 initializeApp();
 const db = getFirestore();
@@ -755,4 +757,71 @@ export const zatcaExport = onCall({ cors: true, region: "us-central1" }, async (
       ? { timestamp: last.timestamp, invoiceNumber: last.invoice_number }
       : null,
   };
+});
+
+// ═══════════════════════════════════════════════════════════════════
+// DAILY REPORT EMAIL (see dailyEmail.js)
+// ═══════════════════════════════════════════════════════════════════
+async function sendReportEmail({ to, subject, html }) {
+  const config = (await db.collection("report_config").doc("main").get()).data() || {};
+  if (!config.templateId) throw new Error("The EmailJS report template is not set in the admin panel.");
+  const resp = await fetch("https://api.emailjs.com/api/v1.0/email/send", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(20000),
+    body: JSON.stringify({
+      service_id: EMAILJS_SERVICE, template_id: config.templateId, user_id: EMAILJS_PUBLIC_KEY,
+      accessToken: await getSecret("emailjsPrivateKey"),
+      template_params: { to_email: to, subject, report_html: html },
+    }),
+  });
+  if (!resp.ok) throw new Error(`EmailJS refused the email (${resp.status}): ${(await resp.text().catch(() => "")).slice(0, 200)}`);
+}
+
+// 00:05 Riyadh time. The two later runs only pick up reports that failed or
+// were not reached; one that was sent is never sent again.
+export const sendDailyReports = onSchedule(
+  { schedule: "5,20,35 0 * * *", timeZone: "Asia/Riyadh", region: "us-central1", timeoutSeconds: 540, memory: "512MiB", maxInstances: 1 },
+  async () => { await makeDailyEmail({ db, send: sendReportEmail }).runAll(); }
+);
+
+// The admin panel's only way to these settings: no client can read or write them.
+export const adminDailyReport = onCall({ cors: true, region: "us-central1", timeoutSeconds: 120, memory: "512MiB" }, async (req) => {
+  if (!req.auth) throw new HttpsError("unauthenticated", "Sign-in required.");
+  if (!(req.auth.token?.email === ADMIN_EMAIL && req.auth.token?.email_verified)) throw new HttpsError("permission-denied", "Admin only.");
+  const { action, licenseKey, templateId, enabled } = req.data || {};
+  const configRef = db.collection("report_config").doc("main");
+
+  if (action === "list") {
+    const [snap, config, key] = await Promise.all([db.collection("report_settings").get(), configRef.get(), getSecret("emailjsPrivateKey")]);
+    return {
+      templateId: config.data()?.templateId || "", hasPrivateKey: !!key,
+      clients: Object.fromEntries(snap.docs.map((d) => [d.id, d.data()])),
+    };
+  }
+  if (action === "template") {
+    const id = String(templateId || "").trim();
+    if (!/^template_[A-Za-z0-9_-]{1,40}$/.test(id)) throw new HttpsError("invalid-argument", "An EmailJS template ID looks like template_ab12cd3.");
+    await configRef.set({ templateId: id, updatedAt: new Date().toISOString() }, { merge: true });
+    return { ok: true };
+  }
+
+  const key = String(licenseKey || "").trim();
+  if (!key || key.includes("/")) throw new HttpsError("invalid-argument", "licenseKey is required.");
+  if (!(await db.collection("pending_activations").doc(key).get()).exists) throw new HttpsError("not-found", "Client not found.");
+  let emails;
+  try { emails = parseEmails(req.data?.emails); } catch (e) { throw new HttpsError("invalid-argument", e.message); }
+
+  if (action === "save") {
+    if (enabled && !emails.length) throw new HttpsError("invalid-argument", "Enter an email address first.");
+    await db.collection("report_settings").doc(key).set({ emails, enabled: !!enabled, updatedAt: new Date().toISOString() }, { merge: true });
+    return { ok: true, emails };
+  }
+  if (action === "test") {
+    if (!emails.length) throw new HttpsError("invalid-argument", "Enter an email address first.");
+    const day = shiftDay(riyadhDay(Date.now()), -1);
+    try { return { ok: true, ...(await makeDailyEmail({ db, send: sendReportEmail }).sendTest(key, day, emails)) }; }
+    catch (e) { console.error("[daily report] test", key, e.message); throw new HttpsError("failed-precondition", String(e.message).slice(0, 300)); }
+  }
+  throw new HttpsError("invalid-argument", "Unknown action.");
 });
