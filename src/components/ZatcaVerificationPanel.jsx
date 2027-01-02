@@ -61,7 +61,8 @@ export default function ZatcaVerificationPanel({ licenseKey, serviceUrl, getAuth
   // ── Overall verdict ────────────────────────────────────────────────────────
   const data = state.data;
   const egs = data?.egs || {};
-  const certLevel = egs.certificateLevel; // ok | warning | critical | expired | unknown
+  const certLevel = egs.certificateLevel || "unknown"; // older servers do not send it
+  // // ok | warning | critical | expired | unknown
   const certBad = certLevel === "expired" || certLevel === "critical";
   const verified = state.phase === "ready" && data?.ready === true && egs.productionReady === true && !certBad;
 

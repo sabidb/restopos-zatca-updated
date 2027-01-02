@@ -36,6 +36,24 @@ export function mergeDeviceStatus(saved, res) {
   };
 }
 
+// A ZATCA server that predates /zatca/device-status answers it with 404, and a
+// till that did not do the activation itself then stayed on Phase 1 for good.
+// /zatca/preflight exists on every version and reports the same certificate.
+// It can only switch reporting ON: anything short of a clear yes is null.
+// It does not say when activation happened, so a till learning it here starts
+// from now; older sales are picked up once the server can give the real time.
+export function statusFromPreflight(saved, pre, now = new Date().toISOString()) {
+  if (pre?.egs?.productionReady !== true || !pre.environment) return null;
+  return {
+    productionReady: true,
+    environment: pre.environment,
+    setupStep: "done",
+    activatedAt: (saved?.productionReady === true && saved.activatedAt) || now,
+    certificateLevel: pre.egs.certificateLevel || null,
+    certificateDaysLeft: pre.egs.certificateDaysLeft ?? null,
+  };
+}
+
 // Invoices whose fate should be asked about: issued by this device since
 // activation and not confirmed. Only this device's own — another till's copies
 // arrive through the cloud archive, and that till reports them itself.

@@ -34,7 +34,7 @@ import { nextCellId as _gridNextCellId } from "./lib/gridNav.js";
 import { touchedLine } from "./lib/cartScroll.js";
 import { needsDriver } from "./lib/receiptRaster.js";
 import { receiptToEscPos, receiptToSlices, drawQrMatrix } from "./lib/receiptRender.js";
-import { mergeDeviceStatus, unconfirmedInvoices, reconcile as reconcileZatca, pruneQueue, isUnsent, isSignedQR, setupReminder, withinMs, zatcaLine, zatcaLineTax, zatcaIssueTime } from "./lib/zatcaSync.js";
+import { mergeDeviceStatus, statusFromPreflight, unconfirmedInvoices, reconcile as reconcileZatca, pruneQueue, isUnsent, isSignedQR, setupReminder, withinMs, zatcaLine, zatcaLineTax, zatcaIssueTime } from "./lib/zatcaSync.js";
 import { resolveKeyOnRestore as _resolveKeyOnRestore } from "./lib/syncMerge.js";
 import { initDeviceRegistry, claimDevicePrefix, isDeviceRegistryReady, newOwnerNonce } from "./lib/deviceRegistry.js";
 import { initCatalogueCloud, setCatalogueLicense, catalogueCloud, loadAllItems as loadCatalogueCloud, getCatalogueCount, backfillCatalogue, retryPendingCatalogueWrites, getPendingCatalogueWrites, getCatalogueIdSets, purgeOldTombstones, watchCatalogueChanges, applyCloudChanges, mergeMissingFromCloud } from "./lib/catalogueCloud.js";
@@ -806,18 +806,25 @@ function syncPhase2Status({force=false}={}){
   return _phase2Syncing;
 }
 async function _syncPhase2Status(licenseKey){
+  const post=async(path,body)=>fetch(`${ZATCA_SERVICE_URL}${path}`,{method:"POST",headers:await zatcaAuthHeaders(),
+    body:JSON.stringify({licenseKey,...body}),signal:_timeoutSignal(20000)});
+  let serverTooOld=false;
   const ask=async(serialNumbers)=>{
-    const res=await fetch(`${ZATCA_SERVICE_URL}/zatca/device-status`,{method:"POST",headers:await zatcaAuthHeaders(),
-      body:JSON.stringify({licenseKey,serialNumbers}),signal:_timeoutSignal(20000)});
+    const res=await post("/zatca/device-status",{serialNumbers});
+    serverTooOld=res.status===404;
     const d=await res.json().catch(()=>({}));
     return res.ok&&d.success===true&&typeof d.productionReady==="boolean"?d:null;
   };
-  const first=await ask([]);
-  if(!first)return;
+  let first=await ask([]);
+  if(!first&&serverTooOld){
+    const pre=await (await post("/zatca/preflight",{})).json().catch(()=>null);
+    first=statusFromPreflight(LS.get("restopos_zatca_phase2_status"),pre);
+  }
+  if(!first){console.warn("[ZATCA] no usable activation status from the service");return;}
   _phase2SyncAt=Date.now();
   const status=mergeDeviceStatus(LS.get("restopos_zatca_phase2_status"),first);
   LS.set("restopos_zatca_phase2_status",status);
-  if(!status.productionReady)return;
+  if(!status.productionReady||serverTooOld)return;
   const open=unconfirmedInvoices(invoiceStorage.getAll(),{activatedAt:status.activatedAt,devicePrefix:getDeviceInvoicePrefix()});
   for(let i=0;i<open.length;i+=30){
     const asked=open.slice(i,i+30);
@@ -2513,15 +2520,25 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.25.0";
-const APP_VERSION_FULL="RestoPOS v29.25.0 · ZATCA Phase 2";
+const APP_VERSION="v29.25.1";
+const APP_VERSION_FULL="RestoPOS v29.25.1 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
-    version:"v29.25.0",
+    version:"v29.25.1",
     date:"02 Jan 2027",
     badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "🧾 ZATCA Phase 2: a second till now recognises that your shop is activated. Only the till where the OTP was entered did before; the others kept showing \"ZATCA P1\" and \"setup is not finished\" and did not report their sales. No new OTP is needed.",
+      "📅 The ZATCA page no longer says the certificate \"expires in undefined day(s)\" when the expiry date is not available.",
+    ],
+  },
+  {
+    version:"v29.25.0",
+    date:"02 Jan 2027",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "💾 The red \"storage may be full\" warning is fixed at its source. The browser gives the app only a small space, and e-invoices, sales history, purchases, stock movements and logs filled it over time. They now live in a much larger space on the same device. Nothing is deleted, and it happens by itself the first time the till opens this version.",

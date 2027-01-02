@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { outcomeOf, mergeDeviceStatus, unconfirmedInvoices, reconcile, pruneQueue, isSignedQR, setupReminder, withinMs, zatcaLine, zatcaLineTax, zatcaIssueTime } from "./zatcaSync.js";
+import { outcomeOf, mergeDeviceStatus, statusFromPreflight, unconfirmedInvoices, reconcile, pruneQueue, isSignedQR, setupReminder, withinMs, zatcaLine, zatcaLineTax, zatcaIssueTime } from "./zatcaSync.js";
 
 const inv = (n, extra = {}) => ({ invoice_number: `INV-AAAAAA-${n}`, timestamp: "2026-12-20T10:00:00.000Z", icv: 1000 + n, ...extra });
 const ctx = { activatedAt: "2026-12-01T00:00:00.000Z", devicePrefix: "AAAAAA" };
@@ -105,4 +105,21 @@ test("an ordinary line is unchanged", () => {
 });
 test("a sale after midnight in Riyadh is dated that day", () => {
   assert.deepEqual(zatcaIssueTime("2026-12-31T22:30:05.000Z"), { issue_date: "2027-01-01", issue_time: "01:30:05" });
+});
+
+test("a server without device-status: preflight switches a second till on, never off", () => {
+  const now = "2027-01-02T02:00:00.000Z";
+  const old = { environment: "production", ready: true, egs: { onboarded: true, productionReady: true } };
+  const s = mergeDeviceStatus(null, statusFromPreflight(null, old, now));
+  assert.equal(s.productionReady, true);
+  assert.equal(s.activatedAt, now);
+  assert.equal(setupReminder(s), null);
+  // The till that did the activation keeps its own, earlier time.
+  assert.equal(statusFromPreflight({ productionReady: true, activatedAt: "2027-01-02T01:00:00.000Z" }, old, now).activatedAt, "2027-01-02T01:00:00.000Z");
+  // A failed attempt's timestamp is not an activation time.
+  assert.equal(statusFromPreflight({ productionReady: false, activatedAt: "2026-01-01T00:00:00.000Z" }, old, now).activatedAt, now);
+  for (const bad of [null, {}, { error: "Not authorized for this license." }, { environment: "production", egs: { productionReady: false } }])
+    assert.equal(statusFromPreflight(null, bad, now), null);
+  // Once the server is updated its real activation time replaces ours.
+  assert.equal(mergeDeviceStatus(s, { productionReady: true, environment: "production", activatedAt: "2027-01-02T00:30:00.000Z" }).activatedAt, "2027-01-02T00:30:00.000Z");
 });
