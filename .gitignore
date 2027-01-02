@@ -28,3 +28,4 @@ rules-test/node_modules
 # e2e pulls in playwright; same reasoning
 e2e/node_modules
 functions/node_modules
+.env

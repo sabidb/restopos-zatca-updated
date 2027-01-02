@@ -2512,15 +2512,24 @@ function getDeviceInfo(){
   const browser=ua.includes("Chrome")?"Chrome":ua.includes("Firefox")?"Firefox":ua.includes("Safari")?"Safari":ua.includes("Edge")?"Edge":"Other";
   return{brand,os,browser,userAgent:ua.slice(0,120),screenW:screen.width,screenH:screen.height};
 }
-const APP_VERSION="v29.24.0";
-const APP_VERSION_FULL="RestoPOS v29.24.0 · ZATCA Phase 2";
+const APP_VERSION="v29.25.0";
+const APP_VERSION_FULL="RestoPOS v29.25.0 · ZATCA Phase 2";
 
 // ── Changelog — add a new entry here with every release ──────────
 const CHANGELOG=[
   {
+    version:"v29.25.0",
+    date:"02 Jan 2027",
+    badge:"Latest",
+    badgeColor:"#10b981",
+    notes:[
+      "📧 Scheduled Reports now actually email themselves. Set up a daily, weekly or monthly report in Settings → Reports → Scheduled Reports and the system sends it automatically — daily at 7 AM, weekly on Monday morning, monthly on the 1st (Saudi time). Each email shows the period's orders, revenue, VAT and net, with a payment breakdown and top items. Your schedules are saved to your account, so they keep running even when the till is closed. (If you don't receive a report, ask support to switch on email delivery for your account.)",
+    ],
+  },
+  {
     version:"v29.24.0",
     date:"01 Jan 2027",
-    badge:"Latest",
+    badge:"",
     badgeColor:"#10b981",
     notes:[
       "🧾 Supermarket tills now show live ZATCA reporting status right in the top bar, next to the zoom buttons: how many invoices are still Pending, how many are Submitting to ZATCA right now, and how many have been Submitted. At a glance you can see e-invoices are going through — without opening a report. If any invoice is near its 24-hour deadline or was rejected, a clear alert appears beside the counts. (This shows on supermarket tills only; restaurant mode is unchanged.)",
@@ -17054,13 +17063,43 @@ function ScheduledReports({sales,items}){
   const [schedules,setSchedules]=useState(()=>JSON.parse(localStorage.getItem("restopos_report_schedules")||"[]"));
   const [form,setForm]=useState({name:"Daily Sales Summary",frequency:"daily",email:"",enabled:true,reportType:"sales"});
   const [saved,setSaved]=useState(false);
+  // Schedules are read server-side by the nightly sendScheduledReports Cloud
+  // Function from client_data/{licenseKey}/report_schedules/config, so every
+  // change is mirrored there (not only to localStorage). The cloud copy is the
+  // source of truth — it also carries each schedule's lastSent stamp — so we
+  // load it on mount and let it win over the local mirror.
+  function persistSchedules(list){
+    localStorage.setItem("restopos_report_schedules",JSON.stringify(list));
+    try{
+      const key=LS.get("restopos_license_v2")?.licenseKey;
+      if(key&&!TRIAL&&typeof setDoc==="function"){
+        setDoc(doc(db,"client_data",key,"report_schedules","config"),{schedules:list,updatedAt:new Date().toISOString()},{merge:true})
+          .catch(e=>console.warn("[Reports] cloud schedule save failed:",e&&e.message));
+      }
+    }catch(e){console.warn("[Reports] cloud schedule save skipped:",e&&e.message);}
+  }
+  useEffect(()=>{
+    let cancelled=false;
+    (async()=>{
+      try{
+        const key=LS.get("restopos_license_v2")?.licenseKey;
+        if(!key||TRIAL)return;
+        const snap=await getDoc(doc(db,"client_data",key,"report_schedules","config"));
+        if(!cancelled&&snap.exists()){
+          const cloud=snap.data().schedules;
+          if(Array.isArray(cloud)){ setSchedules(cloud); localStorage.setItem("restopos_report_schedules",JSON.stringify(cloud)); }
+        }
+      }catch(e){console.warn("[Reports] cloud schedule load failed:",e&&e.message);}
+    })();
+    return()=>{cancelled=true;};
+  },[]);
   function addSchedule(){
     if(!form.email.trim())return alert("Email address required.");
     const s={...form,id:Date.now(),createdAt:new Date().toISOString(),lastSent:null};
-    const updated=[...schedules,s];setSchedules(updated);localStorage.setItem("restopos_report_schedules",JSON.stringify(updated));
+    const updated=[...schedules,s];setSchedules(updated);persistSchedules(updated);
     setForm(f=>({...f,email:""}));setSaved(true);setTimeout(()=>setSaved(false),2000);
   }
-  function removeSchedule(id){setSchedules(prev=>{const u=prev.filter(s=>s.id!==id);localStorage.setItem("restopos_report_schedules",JSON.stringify(u));return u;});}
+  function removeSchedule(id){setSchedules(prev=>{const u=prev.filter(s=>s.id!==id);persistSchedules(u);return u;});}
   function previewAndDownload(type){
     const today=TODAY;const todaySales=uniqueSalesById(sales).filter(s=>s.date===today&&isCountableSale(s));
     const revenue=todaySales.reduce((s,o)=>s+(o.total||0),0);
@@ -17075,7 +17114,7 @@ function ScheduledReports({sales,items}){
     <div>
       <div style={{marginBottom:20}}>
         <div style={{fontSize:20,fontWeight:800}}>📅 Scheduled Reports</div>
-        <div style={{fontSize:13,color:C.textMid,marginTop:4}}>Set up automatic report delivery (email delivery requires backend configuration)</div>
+        <div style={{fontSize:13,color:C.textMid,marginTop:4}}>Set up automatic report delivery — the server emails these on schedule (daily 7 AM, weekly Monday, monthly 1st · Asia/Riyadh)</div>
       </div>
       <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:20,alignItems:"start"}}>
         <Card>
@@ -17091,7 +17130,7 @@ function ScheduledReports({sales,items}){
             {saved&&<span style={{fontSize:12,color:C.success,fontWeight:700}}>✓ Schedule saved!</span>}
           </div>
           <div style={{marginTop:14,padding:"10px 14px",background:C.warningLight,border:`1px solid ${C.warning}44`,borderRadius:8,fontSize:12,color:C.warning,fontWeight:600}}>
-            ⚠️ Email delivery requires a backend (Firebase Functions + SendGrid/SMTP). Schedules are saved and ready — contact RestoPOS support to enable email delivery for your account.
+            📧 Saved schedules sync to your account and the server emails them automatically — daily at 7 AM, weekly on Monday, monthly on the 1st (Asia/Riyadh). If you don't receive a report, ask RestoPOS support to confirm email delivery is enabled for your account.
           </div>
         </Card>
         <div style={{display:"flex",flexDirection:"column",gap:14}}>
